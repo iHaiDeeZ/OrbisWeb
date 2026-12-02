@@ -749,6 +749,62 @@ with controller".
   (the PS4 gives one process the GPU: no GPU process). A project of its own: `docs/WEBGPU.md` (pages have
   it from v00.40, below).
 
+**Extension pages without CORS, fallback proxies (v1.07).** User, after v1.06: "same issue". The TLS fix held (no
+certificate errors), and UltraSurf's check now reached its proxy: web.log had http://10.11.0.2:7000/_test_ answered
+200 and 205 (any status under 400 means connected to UltraSurf), but WebKit threw the answers away ("Origin
+chrome-extension://... is not allowed by Access-Control-Allow-Origin"), as it did safe.ultrasurfing.com/check (its
+preflight got 405). Chrome lets an extension's own pages fetch its host permissions without CORS; OrbisWeb now gives
+the background and popup views those match patterns as WebKit's CORS allowlist (`webkit_web_view_set_cors_allowlist`;
+no port in a pattern, `<all_urls>` as `*://*/*`), which loads them no-cors with readable answers and no preflight.
+Second: UltraSurf's PAC lists three proxies a round and Chrome moves to the next when one fails, but OrbisWeb took only
+the first, and some are always down (404 to everything, also from the PC with curl). api.js now sends every proxy
+of the PAC answer; the extension module puts the others in the URI's query (`https://a:443/?wisp-fallback=https://b:443,...`)
+and GLib's GSimpleProxyResolver, patched (scripts/patch-glib-https-proxy.py), returns them all, in order, for
+GSocketClient to try in turn.
+
+**HTTPS proxies' certificates (v1.06).** User, after v1.05: "it did not work". ui.log had UltraSurf setting its
+proxies (https://www.all4women.space:443 and others, rotating), and web.log failed every request through them with
+"Unacceptable TLS certificate", although each proxy's certificate is valid (Let's Encrypt, its www name in the SAN) and
+verifies against OrbisWeb's own CA bundle with openssl. The fault is GLib's: `g_http_proxy_connect` (gio/ghttpproxy.c)
+gives the TLS connection the GProxyAddress as its server identity, which is an IP socket address, so the handshake has
+no SNI and no hostname to match and every HTTPS proxy fails. Patched in src/glib (libgio rebuilt into the sysroot): the
+identity is now the proxy URI's host (`g_network_address_parse_uri`, port 443), falling back to the old one.
+
+**chrome.proxy for VPN extensions (v1.05).** User: "I downloaded vpn extension and it does not work, check why, called
+ultrasurf". UltraSurf 1.9.2 (Chrome, MV3, a module service worker) connects with `chrome.proxy.settings.set` and a PAC
+script returning "HTTPS <host>:443; ..." (its proxies, three a round, rotated when its check of
+http://10.11.0.2:7000/_test_ fails), and OrbisWeb had no `chrome.proxy`: the call failed and nothing changed. Now api.js
+has `proxy.settings.set/get/clear` and `onChange`: a PAC script runs once (its first answer for an ordinary https
+address; with no eval allowed, the first proxy written in it), fixed_servers takes singleProxy (else the https or http
+one) and its bypass list; the browser sets the network session's proxy (`webkit_network_session_set_proxy_settings`,
+CUSTOM with GLib's http/https/socks proxies; DEFAULT or NO_PROXY), and the proxy goes when its extension is turned off
+or removed. Per-address PAC rules and proxy logins (onAuthRequired) are not done; aria2's downloads go direct.
+
+**Ad blocking per site (v1.04).** User, after v1.03: a file-sharing site still would not download. Its web.log (page messages on)
+had clicks on the page's buttons and nothing else: no Turnstile, no download request. The page loads a pop-under
+script (d318g7p3azvr44.cloudfront.net/?zapgd=...) whose ad requests EasyList blocked; it then raises an anti-adblock
+overlay ("pum-overlay") with click and mousedown listeners in the capture phase that cancel every click outside its own
+box, and the lists' hiding rules can hide the overlay itself: the page looks as usual and no click reaches Download.
+OPTIONS > Block ads here (sites.tsv's fourth column) takes the built-in lists out of the tab while it shows that site
+(`ext::set_tab_adblock`, applied as each page starts loading; `add_filter_everywhere` and `attach_tab` leave such tabs
+out); a blocker extension keeps blocking until it is turned off.
+
+**Downloads: a failure that never went away, and one-time links (v1.03).** User: "Failed: the file is there already
+in the downloads always appears and can't be deleted", "for <a file-sharing site> downloads, I can't download".
+- **The failure that came back**: aria2's session file held one magnet link five times. A magnet is two downloads,
+  its metadata (hidden) and the torrent it becomes (shown); Remove took the shown one only, the magnet stayed in the
+  session and came back at every start, and Retry added it once more each time. Four copies failed at once ("already
+  registered"); the fifth fetched the metadata, then stopped with error 13: the torrent's folder was in Downloads
+  without aria2's .aria2 file. Now Remove takes the download, the one it followed and every copy of the same link;
+  their gids go to aria2/removed.txt and `clean_session` drops them (and second copies of a link) from the session
+  file before aria2 starts; and `check-integrity` makes a torrent whose files are there already check its pieces and
+  go on instead of failing.
+- **A file-sharing site**: its share page sends a Turnstile token to /api/turnstile/verify for a ticket, then opens
+  /api/shares/<id>/download?ticket=..., which redirects to the file. WebKit's download made that request (the
+  ticket used) and `hand_to_dm` gave aria2 the request's address: a second request with a spent ticket, refused
+  ("Verification required"). The download manager gets the response's address now, the file's own after the
+  redirects.
+
 **The extension manager, and two v1.01 faults (v1.02).** User: "first create extension manager, also let it support both
 chrome and firefox extensions similar to the ones in the download folder" (uBlock Origin Lite .crx from the Chrome
 Web Store, uBlock Origin .xpi from Firefox's add-ons), and "I used picture in picture and it exited to main menu".

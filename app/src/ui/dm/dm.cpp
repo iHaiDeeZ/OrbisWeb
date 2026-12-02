@@ -27,6 +27,8 @@
 #include <map>
 #include <mutex>
 #include <pthread.h>
+#include <set>
+#include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -88,6 +90,7 @@ struct Meta {
     double added = 0;
     bool handed_over = false;   // given to WebKit's downloader after aria2 failed it
     bool reported = false;      // its end said (toast, history)
+    uint64_t parent = 0;        // (v1.03) the magnet / .torrent download this one followed, 0 for none
 };
 
 Host H;
@@ -190,6 +193,75 @@ const char *error_words(int code)
 }
 
 #if defined(WISP_HAVE_ARIA2)
+// (v1.03) Downloads the user removed: their gids, so the session file loses them at the next start (aria2 keeps a
+// stopped download's result, and saves a failed one, whatever removeDownload says)
+constexpr const char *REMOVED_FILE = WISP_DATA "/aria2/removed.txt";
+
+void forget_gid(uint64_t gid)
+{
+    if (FILE *f = fopen(REMOVED_FILE, "a")) {
+        fprintf(f, "%s\n", aria2::gidToHex(gid).c_str());
+        fclose(f);
+    }
+}
+
+// The session file without what was removed and without second copies of a link (each entry: a line of its
+// addresses, then its options, indented)
+void clean_session()
+{
+    std::set<std::string> removed;
+    if (FILE *f = fopen(REMOVED_FILE, "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (line[0])
+                removed.insert(line);
+        }
+        fclose(f);
+    }
+    FILE *f = fopen(SESSION_FILE, "r");
+    if (!f)
+        return;
+    std::vector<std::vector<std::string>> entries;
+    std::string text;
+    char buf[16384];
+    while (fgets(buf, sizeof buf, f)) {
+        std::string line = buf;
+        if (line.empty())
+            continue;
+        if (line[0] != ' ' && line[0] != '\t')
+            entries.emplace_back();
+        if (!entries.empty())
+            entries.back().push_back(line);
+    }
+    fclose(f);
+    std::set<std::string> seen;
+    std::string out;
+    int dropped = 0;
+    for (const auto &entry : entries) {
+        std::string key = entry[0].substr(0, entry[0].find_first_of("\t\r\n"));
+        std::string gid;
+        for (const std::string &line : entry)
+            if (line.find(" gid=") == 0)
+                gid = line.substr(5, line.find_first_of("\r\n") - 5);
+        if ((!gid.empty() && removed.count(gid)) || !seen.insert(key).second) {
+            dropped++;
+            continue;
+        }
+        for (const std::string &line : entry)
+            out += line;
+    }
+    if (dropped) {
+        if (FILE *w = fopen((std::string(SESSION_FILE) + ".new").c_str(), "w")) {
+            fputs(out.c_str(), w);
+            fclose(w);
+            rename((std::string(SESSION_FILE) + ".new").c_str(), SESSION_FILE);
+        }
+        wisp_log("dm: %d of the session's %zu downloads left out (removed, or a second copy of a link)", dropped, entries.size());
+    }
+    unlink(REMOVED_FILE);   // (what it named is out of the session now)
+}
+
 void engine_snapshot(aria2::Session *session)
 {
     // every download aria2 has now, and the ones it was given (finished ones stay with it)
@@ -199,7 +271,7 @@ void engine_snapshot(aria2::Session *session)
     std::vector<Item> items;
     std::vector<std::string> said, handed;
     std::vector<uint64_t> gone;
-    std::vector<std::pair<uint64_t, std::string>> follow;
+    std::vector<std::tuple<uint64_t, std::string, uint64_t>> follow;   // (the new one, its address, its parent)
     for (auto &[gid, meta] : metas) {
         aria2::DownloadHandle *handle = aria2::getDownloadHandle(session, gid);
         if (!handle) {
@@ -230,7 +302,7 @@ void engine_snapshot(aria2::Session *session)
         const std::vector<aria2::A2Gid> &followed = handle->getFollowedBy();
         for (aria2::A2Gid next : followed)
             if (!metas.count(next))
-                follow.emplace_back(next, meta.uri);
+                follow.emplace_back(next, meta.uri, gid);
         item.hidden = !followed.empty();
         if (item.torrent) {
             const std::string name = handle->getBtMetaInfo().name;
@@ -271,10 +343,11 @@ void engine_snapshot(aria2::Session *session)
     }
     for (uint64_t gid : gone)
         metas.erase(gid);
-    for (auto &[gid, uri] : follow) {
+    for (auto &[gid, uri, parent] : follow) {
         Meta &meta = metas[gid];
         meta.added = wisp_seconds();
         meta.uri = uri;
+        meta.parent = parent;
     }
     const std::vector<std::string> &links = handed;
     const aria2::GlobalStat stat = aria2::getGlobalStat(session);
@@ -328,10 +401,32 @@ void engine_apply(aria2::Session *session, std::vector<Command> &todo)
             aria2::unpauseDownload(session, command.gid);
             break;
         case Command::Remove: {
-            auto it = metas.find(command.gid);
-            aria2::removeDownload(session, command.gid, true);
-            if (it != metas.end())
-                metas.erase(it);
+            // (v1.03) the download, the magnet / .torrent it came from, and every other copy of the same link: a
+            // magnet's own download stayed in aria2's session file when only the torrent shown was removed, and came
+            // back (with the torrent's error) at every start; Retry added the magnet once more each time
+            std::set<uint64_t> gone { command.gid };
+            std::set<std::string> uris;
+            for (size_t added = 1; added;) {
+                added = 0;
+                for (auto &[gid, meta] : metas) {
+                    if (!gone.count(gid))
+                        continue;
+                    if (meta.parent && gone.insert(meta.parent).second)
+                        added++;
+                    if (!meta.uri.empty())
+                        uris.insert(meta.uri);
+                }
+                for (auto &[gid, meta] : metas)
+                    if (!gone.count(gid) && !meta.uri.empty() && uris.count(meta.uri)) {
+                        gone.insert(gid);
+                        added++;
+                    }
+            }
+            for (uint64_t gid : gone) {
+                aria2::removeDownload(session, gid, true);
+                metas.erase(gid);
+                forget_gid(gid);
+            }
             break;
         }
         case Command::PauseAll:
@@ -383,6 +478,9 @@ void *engine_main(void *)
         { "check-certificate", "true" },
         { "auto-file-renaming", "true" },
         { "allow-overwrite", "false" },
+        // (v1.03) a torrent whose files are there already without aria2's .aria2 file: their pieces checked and
+        // the download goes on (error 13, "the file is there already", stopped it at every start)
+        { "check-integrity", "true" },
         { "max-tries", "5" },
         { "retry-wait", "3" },
         { "connect-timeout", "20" },
@@ -418,6 +516,7 @@ void *engine_main(void *)
         { "auto-save-interval", "20" },
         { "force-save", "false" },
     };
+    clean_session();   // (v1.03)
     if (exists(SESSION_FILE))
         options.emplace_back("input-file", SESSION_FILE);
     aria2::SessionConfig config;

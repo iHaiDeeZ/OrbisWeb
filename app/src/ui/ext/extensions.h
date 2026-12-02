@@ -37,6 +37,9 @@ struct Browser {
     std::function<void(int tab)> activate_tab;
     std::function<void(const std::string &text)> toast;
     std::function<void()> redraw;
+    // (v1.05) chrome.proxy: the network session's proxy ("" the system's, "direct" none, else e.g. https://host:443),
+    // and the hosts that go around it
+    std::function<void(const std::string &uri, const std::vector<std::string> &ignore)> set_proxy;
     // the browser's own scripts for a tab's content manager (the media stand-ins), added again each
     // time the extensions' scripts are (they start by removing every script)
     std::function<void(WebKitUserContentManager *ucm)> page_scripts;
@@ -77,6 +80,8 @@ void tab_removed(int tab);
 // or nullptr when the extension takes the click itself (action.onClicked)
 WebKitWebView *action_clicked(const std::string &id, int tab);
 
+// (v1.04) The built-in ad blocker in one tab: off while it shows a site the user allowed ads on
+void set_tab_adblock(int tab, bool block);
 // Built-in ad blocking (EasyList + EasyPrivacy as content rule lists), on by default
 void set_adblock(bool on);
 bool adblock();

@@ -103,6 +103,7 @@ b_glib() {
     # (v00.39) GMutex, GCond and bit locks on the kernel's umtx: pthread objects made and destroyed in a
     # loop used up the kernel library's internal pool (YouTube in 27 minutes)
     python3 "$WISP/scripts/patch-glib-futex.py" "$S/glib"
+    python3 "$WISP/scripts/patch-glib-https-proxy.py" "$S/glib"
     ms glib "$S/glib" -Dselinux=disabled -Dxattr=false -Dlibmount=disabled -Dman-pages=disabled \
         -Dtests=false -Dinstalled_tests=false -Dintrospection=disabled -Dnls=disabled -Dsysprof=disabled \
         -Dglib_debug=disabled -Ddtrace=disabled -Dsystemtap=disabled -Dlibelf=disabled \

@@ -718,6 +718,7 @@ void find_end();
 struct Site {
     double zoom = 0;
     bool mobile = false;
+    bool ads = false;   // (v1.04) ads allowed: the built-in ad blocker leaves the site's pages alone
 };
 std::map<std::string, Site> g_sites;
 bool g_sites_loaded = false;
@@ -731,11 +732,13 @@ void load_sites()
         return;
     g_sites_loaded = true;
     if (FILE *f = fopen(SITES_FILE, "r")) {
-        char host[512];
-        double zoom = 0;
-        int mobile = 0;
-        while (fscanf(f, "%511s %lf %d", host, &zoom, &mobile) == 3)
-            g_sites[host] = {zoom, mobile != 0};
+        char line[700], host[512];
+        while (fgets(line, sizeof line, f)) {
+            double zoom = 0;
+            int mobile = 0, ads = 0;   // (the ads column came in v1.04)
+            if (sscanf(line, "%511s %lf %d %d", host, &zoom, &mobile, &ads) >= 3)
+                g_sites[host] = {zoom, mobile != 0, ads != 0};
+        }
         fclose(f);
     }
 }
@@ -745,8 +748,8 @@ void save_sites()
     const std::string temp = std::string(SITES_FILE) + ".new";
     if (FILE *f = fopen(temp.c_str(), "w")) {
         for (const auto &[host, site] : g_sites)
-            if (site.zoom > 0 || site.mobile)
-                fprintf(f, "%s\t%.2f\t%d\n", host.c_str(), site.zoom, site.mobile ? 1 : 0);
+            if (site.zoom > 0 || site.mobile || site.ads)
+                fprintf(f, "%s\t%.2f\t%d\t%d\n", host.c_str(), site.zoom, site.mobile ? 1 : 0, site.ads ? 1 : 0);
         fclose(f);
         rename(temp.c_str(), SITES_FILE);
     }
@@ -869,6 +872,10 @@ void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer)
     // (v1.01) find in page ends with the page it searched
     if (event == WEBKIT_LOAD_STARTED && S.find_on && active_tab() && active_tab()->view == view)
         find_end();
+    // (v1.04) the built-in ad blocker off for a site the user allowed ads on, before its page's parts load
+    if (event == WEBKIT_LOAD_STARTED && webkit_web_view_get_uri(view))
+        if (const int i = tab_index(view); i >= 0)
+            ext::set_tab_adblock(S.tabs[i].id, !site_of(page_host(webkit_web_view_get_uri(view))).ads);
     on_progress(view, nullptr, nullptr);
 }
 
@@ -3007,6 +3014,12 @@ void hand_to_dm(WebKitDownload *download, const std::string &suggested)
 {
     WebKitURIRequest *request = webkit_download_get_request(download);
     const char *uri = request ? webkit_uri_request_get_uri(request) : nullptr;
+    // (v1.03) the address the file came from, after the redirects: a page's request may hold a ticket good for
+    // one use (mocha.my's /download?ticket=...), which WebKit's own request has used already, and the download
+    // manager's second request was refused ("Verification required")
+    if (WebKitURIResponse *response = webkit_download_get_response(download))
+        if (const char *final_uri = webkit_uri_response_get_uri(response); final_uri && *final_uri && dm::can_take(final_uri))
+            uri = final_uri;
     auto *handover = new Handover { uri ? uri : "", "", suggested };
     if (WebKitWebView *view = webkit_download_get_web_view(download))
         if (const char *page = webkit_web_view_get_uri(view))
@@ -3517,11 +3530,11 @@ void draw_toolbar(int hover)
 // (v00.32: the switches that were here - ad blocking, rendering, the JIT, WebAssembly, WebGL, the WebGPU
 // test, page messages - are on the Settings page with every other setting, ui/pages.cpp)
 const char *const MENU_ITEMS[] = { "New tab", "Reopen closed tab", "Close tab", "Reload", "Find in page", "Reader view",
-    "Mobile layout", "Picture in picture", "Full screen", "Add bookmark", "Bookmarks", "History", "Downloads", "Files",
-    "Extensions", "Settings", "About OrbisWeb", "Restart OrbisWeb", "Leave OrbisWeb" };
+    "Mobile layout", "Block ads here", "Picture in picture", "Full screen", "Add bookmark", "Bookmarks", "History", "Downloads",
+    "Files", "Extensions", "Settings", "About OrbisWeb", "Restart OrbisWeb", "Leave OrbisWeb" };
 constexpr int MENU_COUNT = sizeof MENU_ITEMS / sizeof MENU_ITEMS[0];
 constexpr int MENU_W = 520, MENU_ROW = 46;
-enum MenuItem { M_NEW_TAB, M_REOPEN, M_CLOSE_TAB, M_RELOAD, M_FIND, M_READER, M_MOBILE, M_PIP, M_FULLSCREEN, M_BOOKMARK,
+enum MenuItem { M_NEW_TAB, M_REOPEN, M_CLOSE_TAB, M_RELOAD, M_FIND, M_READER, M_MOBILE, M_ADS, M_PIP, M_FULLSCREEN, M_BOOKMARK,
     M_BOOKMARKS, M_HISTORY, M_DOWNLOADS, M_FILES, M_EXTENSIONS, M_SETTINGS, M_ABOUT, M_RESTART, M_LEAVE };
 // WebKit built with WebAssembly (CMake: its ENABLE_WEBASSEMBLY; scripts/build-webkit.sh)
 #ifndef WISP_HAVE_WASM
@@ -3541,13 +3554,16 @@ void draw_menu()
         std::string label = marked ? "Remove bookmark" : MENU_ITEMS[i];
         if (i == M_PIP && S.pip_id)
             label = "End picture in picture";
-        const bool dim = (i == M_REOPEN && S.closed.empty()) || ((i == M_FIND || i == M_READER || i == M_MOBILE) && !page);
+        const bool dim = (i == M_REOPEN && S.closed.empty()) || ((i == M_FIND || i == M_READER || i == M_MOBILE || i == M_ADS) && !page)
+                         || (i == M_ADS && !ext::adblock());
         c.text(32, y + 29, label, 22, dim ? DIM : TEXT);
         std::string value;
         if (i == M_FULLSCREEN)
             value = S.fullscreen ? "On" : "Off";
         else if (i == M_MOBILE && page)
             value = site_of(page_host(page->uri)).mobile ? "On" : "Off";
+        else if (i == M_ADS && page && ext::adblock())
+            value = site_of(page_host(page->uri)).ads ? "Off" : "On";
         else if (i == M_REOPEN && !S.closed.empty())
             value = std::to_string(S.closed.size());
         else if (marked)
@@ -4902,6 +4918,26 @@ void menu_choose(int item)
     case M_FIND: find_ask(); break;
     case M_READER: reader_view(); break;
     case M_MOBILE: toggle_mobile(); break;
+    case M_ADS: {   // (v1.04) the built-in ad blocker on or off for the page's site, then the page again
+        const std::string host = tab ? page_host(tab->uri) : std::string();
+        if (!ext::adblock()) {
+            toast("Ad blocking is off for every site (Settings > Privacy)");
+            break;
+        }
+        if (host.empty()) {
+            toast("Ad blocking per site is for a web page");
+            break;
+        }
+        load_sites();
+        Site &site = g_sites[host];
+        site.ads = !site.ads;
+        save_sites();
+        ext::set_tab_adblock(tab->id, !site.ads);
+        reload(tab);
+        toast(std::string(site.ads ? "Ads allowed on " : "Ads blocked on ") + host +
+              (site.ads ? " (a blocker extension still blocks them: turn it off in Extensions)" : ""));
+        break;
+    }
     case M_PIP: toggle_pip(); break;
     case M_FULLSCREEN:
         if (S.page_fullscreen_view)
@@ -5747,6 +5783,31 @@ void setup_webkit()
     hooks.toast = [](const std::string &text) { toast(text); };
     hooks.redraw = [] { S.ext_buttons_dirty = S.toolbar_dirty = S.dirty = true; };
     hooks.page_scripts = add_page_scripts;
+    // (v1.05) chrome.proxy: the whole network session through the extension's proxy (pages, extensions, WebKit's
+    // own downloads; aria2's downloads go direct)
+    hooks.set_proxy = [](const std::string &uri, const std::vector<std::string> &ignore) {
+        static std::string last;
+        if (uri.empty() || uri == "direct") {
+            webkit_network_session_set_proxy_settings(S.session, uri.empty() ? WEBKIT_NETWORK_PROXY_MODE_DEFAULT : WEBKIT_NETWORK_PROXY_MODE_NO_PROXY, nullptr);
+            if (!last.empty())
+                toast("Proxy off: pages go direct again");
+        } else {
+            std::vector<const char *> hosts;
+            for (const std::string &h : ignore)
+                hosts.push_back(h.c_str());
+            hosts.push_back(nullptr);
+            WebKitNetworkProxySettings *settings = webkit_network_proxy_settings_new(uri.c_str(), hosts.data());
+            webkit_network_session_set_proxy_settings(S.session, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, settings);
+            webkit_network_proxy_settings_free(settings);
+            if (last.empty())
+            {
+                const std::string host = uri.substr(uri.find("://") + 3);
+                toast("Proxy on (an extension): pages go through " + host.substr(0, host.find('/')));
+            }
+        }
+        last = uri == "direct" ? std::string() : uri;
+        wisp_log("proxy: %s", uri.empty() ? "the system's (none)" : uri.c_str());
+    };
     ext::init(hooks);
 
     // Files: a file opened there shows in a tab, or installs when it is an extension's package

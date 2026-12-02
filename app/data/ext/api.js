@@ -323,6 +323,78 @@
         clearAll: api("alarms", "clearAll"), onAlarm: event("alarms.onAlarm"),
     };
 
+    // chrome.proxy (v1.05): the browser's whole network session through one proxy. A PAC script is run once (its
+    // first answer for an ordinary https address); fixed_servers takes singleProxy (or the https/http one).
+    function isPlainHostName(h) { return String(h).indexOf(".") < 0; }
+    function dnsDomainIs(h, d) { h = String(h); d = String(d); return h.length >= d.length && h.substring(h.length - d.length) === d; }
+    function localHostOrDomainIs(h, d) { return h === d || String(d).indexOf(h + ".") === 0; }
+    function isResolvable() { return true; }
+    function isInNet() { return false; }
+    function dnsResolve() { return null; }
+    function myIpAddress() { return "127.0.0.1"; }
+    function dnsDomainLevels(h) { return String(h).split(".").length - 1; }
+    function shExpMatch(s, p) {
+        let re = "";
+        for (const c of String(p))
+            re += c === "*" ? ".*" : c === "?" ? "." : /[A-Za-z0-9]/.test(c) ? c : "\\" + c;
+        return new RegExp("^" + re + "$").test(String(s));
+    }
+    function always() { return true; }
+    function pacAnswer(data) {
+        try {
+            const find = new Function("isPlainHostName", "dnsDomainIs", "localHostOrDomainIs", "isResolvable", "isInNet", "dnsResolve",
+                "myIpAddress", "dnsDomainLevels", "shExpMatch", "weekdayRange", "dateRange", "timeRange", String(data) + "\nreturn FindProxyForURL;")(
+                isPlainHostName, dnsDomainIs, localHostOrDomainIs, isResolvable, isInNet, dnsResolve, myIpAddress, dnsDomainLevels, shExpMatch,
+                always, always, always);
+            return String(find("https://www.example.com/", "www.example.com"));
+        } catch (e) {
+            // (no eval here: the first proxy written in the script)
+            const m = String(data).match(/(PROXY|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+[^\s;'"`]+/i);
+            return m ? m[0] : "DIRECT";
+        }
+    }
+    function proxyRequest(value) {
+        value = value || {};
+        const mode = value.mode;
+        if (mode === "direct")
+            return { mode: "direct" };
+        if (mode === "pac_script") {
+            const pac = value.pacScript || {};
+            if (!pac.data)
+                return { mode: "system" };
+            // (v1.07) every proxy in the answer, in order, up to a DIRECT: the network process tries the next
+            // when one fails, as Chrome does (UltraSurf lists three a round, and some are always down)
+            const uris = [];
+            for (const entry of pacAnswer(pac.data).split(";")) {
+                const [kind, hostport] = entry.trim().split(/\s+/);
+                if (!kind || /^DIRECT$/i.test(kind) || !hostport)
+                    break;
+                const scheme = /^HTTPS$/i.test(kind) ? "https" : /^SOCKS4$/i.test(kind) ? "socks4" : /^SOCKS/i.test(kind) ? "socks5" : "http";
+                uris.push(scheme + "://" + hostport);
+            }
+            if (!uris.length)
+                return { mode: "direct" };
+            return { mode: "fixed", uri: uris[0], fallback: uris.slice(1), ignore: ["localhost", "127.0.0.1"] };
+        }
+        if (mode === "fixed_servers") {
+            const r = value.rules || {};
+            const p = r.singleProxy || r.proxyForHttps || r.proxyForHttp || r.fallbackProxy;
+            if (!p || !p.host)
+                return { mode: "direct" };
+            return { mode: "fixed", uri: (p.scheme || "http") + "://" + p.host + (p.port ? ":" + p.port : ""), ignore: r.bypassList || [] };
+        }
+        return { mode: "system" };
+    }
+    const proxy = {
+        settings: {
+            set: (details, cb) => settle(call("proxy", "set", [proxyRequest(details && details.value), (details && details.value) || null]).then(() => undefined), cb),
+            get: (details, cb) => settle(call("proxy", "get", []), typeof details === "function" ? details : cb),
+            clear: (details, cb) => settle(call("proxy", "set", [{ mode: "system" }, null]).then(() => undefined), typeof details === "function" ? details : cb),
+            onChange: event("proxy.onChange"),
+        },
+        onError: event("proxy.onError"), onProxyError: event("proxy.onError"),
+    };
+
     const menus = {
         create(properties, callback) { call("menus", "create", [properties]).then(() => callback && callback()).catch(() => {}); return properties && properties.id; },
         update: api("menus", "update"), remove: api("menus", "remove"), removeAll: api("menus", "removeAll"),
@@ -338,7 +410,7 @@
     };
 
     const chromeNamespace = {
-        runtime, storage, tabs, windows, action, scripting, declarativeNetRequest, alarms, permissions,
+        runtime, storage, tabs, windows, action, scripting, declarativeNetRequest, alarms, permissions, proxy,
         browserAction: action, pageAction: action, contextMenus: menus, menus,
         i18n: {
             getMessage, getUILanguage: () => "en-US",

@@ -170,6 +170,21 @@ struct Extension {
 Browser B;
 std::vector<std::unique_ptr<Extension>> E;
 std::map<int, WebKitUserContentManager *> tab_ucms;
+// (v1.05) chrome.proxy: the extension whose proxy is set ("" none) and the value it set, for proxy.settings.get
+std::string proxy_owner;
+std::string proxy_value = "{\"mode\":\"system\"}";
+
+// the proxy goes when the extension that set it is turned off or removed
+void drop_proxy_of(const std::string &id)
+{
+    if (proxy_owner.empty() || proxy_owner != id)
+        return;
+    proxy_owner.clear();
+    proxy_value = "{\"mode\":\"system\"}";
+    if (B.set_proxy)
+        B.set_proxy("", {});
+    wisp_log("ext %s: its proxy is gone with it", id.c_str());
+}
 WebKitUserContentFilterStore *filter_store = nullptr;
 std::map<std::string, WebKitUserContentFilter *> filters;   // compiled content rule lists by id
 bool adblock_on = true;
@@ -294,10 +309,21 @@ std::unique_ptr<Extension> load_extension(const std::string &dir, const std::str
 
 // --- content rule lists (ad blocking, declarativeNetRequest) -------------------------------------------
 
+// (v1.04) tabs on a site the user allowed ads on: the built-in ad blocker's lists stay out of them
+std::set<int> ads_allowed_tabs;
+
+bool is_adblock_filter(WebKitUserContentFilter *filter)
+{
+    const char *id = webkit_user_content_filter_get_identifier(filter);
+    return id && !strncmp(id, "adblock-", 8);
+}
+
 void add_filter_everywhere(WebKitUserContentFilter *filter)
 {
+    const bool adblock_list = is_adblock_filter(filter);
     for (auto &[tab, ucm] : tab_ucms)
-        webkit_user_content_manager_add_filter(ucm, filter);
+        if (!adblock_list || !ads_allowed_tabs.count(tab))
+            webkit_user_content_manager_add_filter(ucm, filter);
 }
 
 void remove_filter_everywhere(const std::string &id)
@@ -717,6 +743,44 @@ WebKitUserContentManager *extension_page_ucm(Extension &e, int context)
     return ucm;
 }
 
+// (v1.07) As in Chrome, an extension's own pages (background, popup) fetch the hosts it has permission for
+// without CORS: UltraSurf checks its proxy with a POST to http://10.11.0.2:7000/_test_, whose answer has no
+// Access-Control-Allow-Origin, and WebKit threw the answer away, so every proxy looked down. The manifest's
+// match patterns become WebKit's CORS allowlist ([scheme]://[host]/[path], no port; <all_urls> is everything).
+void allow_host_permissions(const Extension &e, WebKitWebView *view)
+{
+    std::vector<std::string> patterns;
+    auto add = [&](std::string p) {
+        if (p == "<all_urls>" || p == "*://*/*") {
+            patterns.push_back("*://*/*");
+            return;
+        }
+        const size_t scheme_end = p.find("://");
+        if (scheme_end == std::string::npos)
+            return;   // an API permission ("storage", "proxy" ...)
+        const size_t path = p.find('/', scheme_end + 3);
+        std::string host = p.substr(scheme_end + 3, path == std::string::npos ? std::string::npos : path - scheme_end - 3);
+        if (host.empty() || host[0] != '[') {
+            const size_t colon = host.find(':');
+            if (colon != std::string::npos)
+                host.resize(colon);
+        }
+        patterns.push_back(p.substr(0, scheme_end) + "://" + host + (path == std::string::npos ? "/*" : p.substr(path)));
+    };
+    for (const char *key : { "permissions", "host_permissions", "optional_host_permissions" })
+        if (e.manifest.HasMember(key) && e.manifest[key].IsArray())
+            for (auto &p : e.manifest[key].GetArray())
+                if (p.IsString())
+                    add(p.GetString());
+    if (patterns.empty())
+        return;
+    std::vector<const char *> list;
+    for (const std::string &p : patterns)
+        list.push_back(p.c_str());
+    list.push_back(nullptr);
+    webkit_web_view_set_cors_allowlist(view, list.data());
+}
+
 void start_background(Extension &e)
 {
     const std::string page = background_page(e);
@@ -726,6 +790,7 @@ void start_background(Extension &e)
     e.background = B.make_view(e.background_ucm);
     if (!e.background)
         return;
+    allow_host_permissions(e, e.background);
     const std::string uri = "chrome-extension://" + e.id + page;
     webkit_web_view_load_uri(e.background, uri.c_str());
     wisp_log("ext %s: background page %s", e.id.c_str(), uri.c_str());
@@ -1381,6 +1446,41 @@ gboolean on_message(WebKitUserContentManager *ucm, JSCValue *value, WebKitScript
         return TRUE;
     }
 
+    // (v1.05) chrome.proxy: api.js reduced the request to {mode: "system" | "direct" | "fixed", uri, ignore}; the browser
+    // sets its network session so (B.set_proxy). The extension that set it owns it: off or removed, the proxy goes too.
+    if (api == "proxy") {
+        if (method == "set") {
+            const Value &request = arg(0);
+            const std::string mode = str(request, "mode");
+            std::vector<std::string> ignore;
+            if (request.IsObject() && request.HasMember("ignore") && request["ignore"].IsArray())
+                for (auto &h : request["ignore"].GetArray())
+                    if (h.IsString())
+                        ignore.push_back(h.GetString());
+            std::string uri = mode == "fixed" ? str(request, "uri") : mode == "direct" ? std::string("direct") : std::string();
+            // (v1.07) a PAC answer's other proxies ride in the URI's query; GLib's resolver (patched,
+            // scripts/patch-glib-https-proxy.py) hands them to the network process as fallbacks
+            if (mode == "fixed" && request.HasMember("fallback") && request["fallback"].IsArray()) {
+                std::string list;
+                for (auto &f : request["fallback"].GetArray())
+                    if (f.IsString() && std::string(f.GetString()).find_first_of(", ?#") == std::string::npos)
+                        list += (list.empty() ? "" : ",") + std::string(f.GetString());
+                if (!list.empty())
+                    uri += "/?wisp-fallback=" + list;
+            }
+            if (B.set_proxy)
+                B.set_proxy(uri, ignore);
+            proxy_owner = uri.empty() ? std::string() : e->id;
+            proxy_value = arg(1).IsNull() ? std::string("{\"mode\":\"system\"}") : to_json(arg(1));
+            wisp_log("ext %s: proxy %s", e->id.c_str(), uri.empty() ? "back to the system's" : uri.c_str());
+            reply_json(reply, ctx, "null");
+            return TRUE;
+        }
+        reply_json(reply, ctx, "{\"value\":" + proxy_value + ",\"levelOfControl\":\"" +
+                                   std::string(proxy_owner == e->id ? "controlled_by_this_extension" : "controllable_by_this_extension") + "\"}");
+        return TRUE;
+    }
+
     if (api == "notifications" && method == "create") {
         const Value &o = arg(1);
         const std::string title = str(o, "title"), message = str(o, "message");
@@ -1656,6 +1756,7 @@ void set_enabled(const std::string &id, bool enabled)
     } else {
         stop_background(*e);
         remove_filter_everywhere("ext-" + e->id);
+        drop_proxy_of(e->id);   // (v1.05)
     }
     refresh_tabs();
 }
@@ -1667,6 +1768,7 @@ void uninstall(const std::string &id)
         return;
     stop_background(*e);
     remove_filter_everywhere("ext-" + id);
+    drop_proxy_of(id);   // (v1.05)
     const std::string dir = e->dir;
     E.erase(std::remove_if(E.begin(), E.end(), [&](auto &x) { return x->id == id; }), E.end());
     remove_tree(dir);
@@ -1680,8 +1782,28 @@ void attach_tab(int tab, WebKitUserContentManager *ucm)
     g_object_set_data(G_OBJECT(ucm), "wisp-ext-context", GINT_TO_POINTER(tab + 1000));
     attach_extensions(tab, ucm);
     for (auto &[id, filter] : filters)
-        if (id.rfind("adblock-", 0) != 0 || adblock_on)
+        if (id.rfind("adblock-", 0) != 0 || (adblock_on && !ads_allowed_tabs.count(tab)))
             webkit_user_content_manager_add_filter(ucm, filter);
+}
+
+void set_tab_adblock(int tab, bool block)
+{
+    const bool was_allowed = ads_allowed_tabs.count(tab) != 0;
+    if (block)
+        ads_allowed_tabs.erase(tab);
+    else
+        ads_allowed_tabs.insert(tab);
+    const auto it = tab_ucms.find(tab);
+    if (it == tab_ucms.end() || was_allowed == !block)
+        return;
+    for (auto &[id, filter] : filters) {
+        if (id.rfind("adblock-", 0) != 0)
+            continue;
+        if (block && adblock_on)
+            webkit_user_content_manager_add_filter(it->second, filter);
+        else if (!block)
+            webkit_user_content_manager_remove_filter_by_id(it->second, id.c_str());
+    }
 }
 
 void detach_tab(int tab)
@@ -1733,6 +1855,7 @@ WebKitWebView *action_clicked(const std::string &id, int tab)
     WebKitWebView *view = B.make_view ? B.make_view(ucm) : nullptr;
     g_object_unref(ucm);
     if (view) {
+        allow_host_permissions(*e, view);
         const std::string uri = "chrome-extension://" + e->id + "/" + e->popup;
         webkit_web_view_load_uri(view, uri.c_str());
     }
