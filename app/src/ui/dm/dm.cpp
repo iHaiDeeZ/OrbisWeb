@@ -75,8 +75,9 @@ struct Item {
 // --- The engine's side (its thread) --------------------------------------------------------------------
 
 struct Command {
-    enum Kind { Add, Pause, Resume, Remove, PauseAll, ResumeAll, Forget, Stop } kind;
+    enum Kind { Add, Pause, Resume, Remove, PauseAll, ResumeAll, Forget, Stop, Withdraw } kind;
     uint64_t gid = 0;
+    int ticket = 0;    // (v1.08) Add: a page's download on trial (see add); Withdraw: the one to take back
     std::string uri, name;
     std::vector<std::string> headers;
     std::string dir;   // Add: the folder it goes to (v00.29: the one chosen then; "" WISP_DOWNLOADS)
@@ -91,6 +92,8 @@ struct Meta {
     bool handed_over = false;   // given to WebKit's downloader after aria2 failed it
     bool reported = false;      // its end said (toast, history)
     uint64_t parent = 0;        // (v1.03) the magnet / .torrent download this one followed, 0 for none
+    int ticket = 0;             // (v1.08) a page's download on trial: the browser hears once whether it started
+    bool ticket_said = false;
 };
 
 Host H;
@@ -100,6 +103,7 @@ std::vector<Item> snapshot;            // the engine's downloads, as of its last
 int speed_down = 0, speed_up = 0;
 std::vector<std::string> notices;      // toasts for the UI thread
 std::vector<std::string> fallbacks;    // links for WebKit's downloader (UI thread)
+std::vector<std::pair<int, bool>> verdicts;   // (v1.08) trials' outcomes for the UI thread: (ticket, started)
 bool snapshot_new = false;
 std::atomic<bool> engine_up{false}, engine_failed{false}, stopping{false};
 pthread_t engine_thread;
@@ -270,6 +274,7 @@ void engine_snapshot(aria2::Session *session)
             metas[gid].added = wisp_seconds();
     std::vector<Item> items;
     std::vector<std::string> said, handed;
+    std::vector<std::pair<int, bool>> ticket_news;
     std::vector<uint64_t> gone;
     std::vector<std::tuple<uint64_t, std::string, uint64_t>> follow;   // (the new one, its address, its parent)
     for (auto &[gid, meta] : metas) {
@@ -318,6 +323,21 @@ void engine_snapshot(aria2::Session *session)
             item.name = !item.path.empty() ? base_name(item.path) : (meta.name.empty() ? name_from_uri(item.uri) : meta.name);
         }
         aria2::deleteDownloadHandle(handle);
+        // (v1.08) a page's download on trial: started (bytes came) or not (it failed first); one that failed is
+        // WebKit's, whose own download of it is still running, so it leaves this list without a word
+        if (meta.ticket && !meta.ticket_said) {
+            if (item.done > 0 || item.state == State::Complete) {
+                meta.ticket_said = true;
+                ticket_news.emplace_back(meta.ticket, true);
+            } else if (item.state == State::Error || item.state == State::Removed) {
+                meta.ticket_said = true;
+                meta.reported = true;
+                meta.handed_over = true;
+                ticket_news.emplace_back(meta.ticket, false);
+                wisp_log("dm: %s: aria2 could not start it (%s); the browser's own download of it goes on", meta.uri.c_str(),
+                    error_words(item.error));
+            }
+        }
         // its end, once: a toast, the history; a page's download aria2 could not have goes to WebKit
         if (!meta.reported && !item.hidden && (item.state == State::Complete || item.state == State::Error)) {
             meta.reported = true;
@@ -357,6 +377,7 @@ void engine_snapshot(aria2::Session *session)
     speed_up = stat.uploadSpeed;
     notices.insert(notices.end(), said.begin(), said.end());
     fallbacks.insert(fallbacks.end(), links.begin(), links.end());
+    verdicts.insert(verdicts.end(), ticket_news.begin(), ticket_news.end());
     snapshot_new = true;
 }
 
@@ -383,14 +404,19 @@ void engine_apply(aria2::Session *session, std::vector<Command> &todo)
                 meta.headers = command.headers;
                 meta.from_page = !command.headers.empty();
                 meta.added = wisp_seconds();
+                meta.ticket = command.ticket;
                 wisp_log("dm: added %s (gid %s, into %s)", command.uri.c_str(), aria2::gidToHex(gid).c_str(),
                     command.dir.empty() ? WISP_DOWNLOADS : command.dir.c_str());
             } else {
                 wisp_log("dm: aria2 refused %s (%d)", command.uri.c_str(), result);
                 std::lock_guard<std::mutex> guard(lock);
-                notices.push_back("The download manager cannot take this link");
-                if (!command.headers.empty())
-                    fallbacks.push_back(command.uri);
+                if (command.ticket) {
+                    verdicts.emplace_back(command.ticket, false);   // (v1.08: WebKit's own download goes on)
+                } else {
+                    notices.push_back("The download manager cannot take this link");
+                    if (!command.headers.empty())
+                        fallbacks.push_back(command.uri);
+                }
             }
             break;
         }
@@ -444,6 +470,29 @@ void engine_apply(aria2::Session *session, std::vector<Command> &todo)
                     done.push_back(gid);
             for (uint64_t gid : done)
                 metas.erase(gid);
+            break;
+        }
+        case Command::Withdraw: {   // (v1.08) a trial WebKit finished first: aria2's copy goes, its files too
+            for (auto &[gid, meta] : metas) {
+                if (meta.ticket != command.ticket)
+                    continue;
+                std::vector<std::string> paths;
+                if (aria2::DownloadHandle *handle = aria2::getDownloadHandle(session, gid)) {
+                    for (const aria2::FileData &file : handle->getFiles())
+                        if (!file.path.empty())
+                            paths.push_back(file.path);
+                    aria2::deleteDownloadHandle(handle);
+                }
+                aria2::removeDownload(session, gid, true);
+                for (const std::string &path : paths) {
+                    unlink(path.c_str());
+                    unlink((path + ".aria2").c_str());
+                }
+                forget_gid(gid);
+                metas.erase(gid);
+                wisp_log("dm: ticket %d withdrawn (the browser's own download finished first)", command.ticket);
+                break;
+            }
             break;
         }
         case Command::Stop:
@@ -1244,13 +1293,22 @@ bool can_take(const std::string &uri)
     return false;
 }
 
-void add(const std::string &uri, const std::vector<std::string> &headers, const std::string &file_name)
+void add(const std::string &uri, const std::vector<std::string> &headers, const std::string &file_name, int ticket)
 {
     Command command { Command::Add };
     command.uri = uri;
     command.headers = headers;
     command.name = file_name;
+    command.ticket = ticket;
     command.dir = wisp_download_folder();   // (the one chosen now; it stays the download's)
+    post(command);
+    P.dirty = true;
+}
+
+void withdraw(int ticket)
+{
+    Command command { Command::Withdraw };
+    command.ticket = ticket;
     post(command);
     P.dirty = true;
 }
@@ -1278,6 +1336,16 @@ void external_progress(int id, double fraction, int64_t bytes)
             item.total = static_cast<int64_t>(bytes / fraction);
         P.dirty = true;
     }
+}
+
+void external_path(int id, const std::string &path)
+{
+    for (Item &item : P.externals)
+        if (item.external == id) {
+            item.path = path;
+            item.name = base_name(path);
+        }
+    rebuild();
 }
 
 void external_done(int id, bool ok, const std::string &)
@@ -1323,11 +1391,13 @@ bool dirty()
 {
     // (called every frame, visible or not: the engine's news goes out from here, on the UI thread)
     std::vector<std::string> said, links;
+    std::vector<std::pair<int, bool>> outcomes;
     bool fresh = false;
     {
         std::lock_guard<std::mutex> guard(lock);
         said.swap(notices);
         links.swap(fallbacks);
+        outcomes.swap(verdicts);
         fresh = snapshot_new;
         snapshot_new = false;
     }
@@ -1337,6 +1407,9 @@ bool dirty()
     for (const std::string &uri : links)
         if (H.browser_download)
             H.browser_download(uri);
+    for (const auto &[ticket, started] : outcomes)
+        if (H.trial_result)
+            H.trial_result(ticket, started);
     if (fresh) {
         rebuild();
         if (H.redraw)

@@ -54,6 +54,8 @@ std::mutex g_lock;
 Ring g_rings[MAX_RINGS];
 bool g_started = false;
 bool g_log = true;
+bool g_port_state = false;   // (v1.09) the port's state read after it opens (settings: audio_port_state; a diagnostic)
+bool g_set_volume = false;   // (v1.09) the volume set after it opens (settings: audio_set_volume; a new port has 0 dB)
 std::atomic<int> g_tone_frames{0};     // the Settings page's tone: frames still to play
 std::atomic<int> g_tone_total{0};
 
@@ -125,11 +127,33 @@ void port_open(Port &p)
         initialized = true;
     }
     // the system's own id (255): a main port is the system's (v00.35's opens with the console's user all
-    // failed, "sceMbusAddHandleByUserId 0x20000007", and 255's played); the console's user only if it fails
-    OrbisUserServiceUserId user = 255;
-    int handle = sceAudioOutOpen(255, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, FRAMES, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
-    if (handle < 0 && !sceUserServiceGetInitialUser(&user) && user >= 0)
-        handle = sceAudioOutOpen(user, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, FRAMES, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+    // failed, "sceMbusAddHandleByUserId 0x20000007", and 255's played); the console's user only if it fails.
+    // (v1.09) Issue #10 (a PS4 Slim): the open with 255 held this thread 16 s and the app ended just after it
+    // (CE-34878-0 while a video played). Each step is logged before it runs, with its time; an open with 255
+    // that fails or takes over 2 s has the console's user tried first from then on.
+    static bool user_first = false;
+    OrbisUserServiceUserId console_user = -1;
+    const bool have_user = !sceUserServiceGetInitialUser(&console_user) && console_user >= 0;
+    OrbisUserServiceUserId user = user_first && have_user ? console_user : 255;
+    wisp_log("audio: opening the PS4's audio out (user %d)...", user);
+    double started = now_s();
+    int handle = sceAudioOutOpen(user, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, FRAMES, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+    double took = now_s() - started;
+    wisp_log("audio: sceAudioOutOpen (user %d) answered 0x%08x in %.2f s", user, static_cast<unsigned>(handle), took);
+    if (user == 255 && (handle < 0 || took > 2.0) && have_user) {
+        user_first = true;
+        if (handle < 0) {
+            user = console_user;
+            started = now_s();
+            handle = sceAudioOutOpen(user, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, FRAMES, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+            wisp_log("audio: sceAudioOutOpen (the console's user %d) answered 0x%08x in %.2f s", user, static_cast<unsigned>(handle),
+                now_s() - started);
+        }
+    } else if (user != 255 && handle < 0) {
+        user = 255;
+        handle = sceAudioOutOpen(255, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, FRAMES, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+        wisp_log("audio: sceAudioOutOpen (user 255 again) answered 0x%08x", static_cast<unsigned>(handle));
+    }
     if (handle < 0) {
         if (!p.failures++)
             wisp_log("audio: the PS4's audio out did not open (sceAudioOutOpen: 0x%08x): pages go on without sound, "
@@ -146,13 +170,18 @@ void port_open(Port &p)
     wisp_log("audio: the PS4's audio out open in the UI (port %d, %s %d, 48 kHz stereo; pages' sound and the sound test play here)%s",
         handle, user == 255 ? "the system's user" : "user", user, p.failures ? " after failing before" : "");
     p.failures = 0;
-    // full volume on both channels (0 dB: 32768)
-    int32_t volume[8] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
-    const int set = sceAudioOutSetVolume(handle, (1 << 0) | (1 << 1), volume);
-    if (set < 0)
-        wisp_log("audio: port %d: sceAudioOutSetVolume failed (0x%08x)", handle, static_cast<unsigned>(set));
-    if (g_log)
+    // full volume on both channels (0 dB: 32768; a new port has it already: v1.09 sets it only when asked)
+    if (g_set_volume) {
+        wisp_log("audio: port %d: setting its volume...", handle);
+        int32_t volume[8] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
+        const int set = sceAudioOutSetVolume(handle, (1 << 0) | (1 << 1), volume);
+        if (set < 0)
+            wisp_log("audio: port %d: sceAudioOutSetVolume failed (0x%08x)", handle, static_cast<unsigned>(set));
+    }
+    if (g_log && g_port_state) {
+        wisp_log("audio: port %d: reading its state...", handle);
         port_state_line(handle, "opened");
+    }
     std::lock_guard<std::mutex> guard(g_lock);
     set_port_open(true);
 }
@@ -395,6 +424,8 @@ void ring_gone(int key)
 void wisp_audio_out_start()
 {
     g_log = wisp_setting_int("audio_log", 1) != 0;
+    g_port_state = wisp_setting_int("audio_port_state", 0) != 0;
+    g_set_volume = wisp_setting_int("audio_set_volume", 0) != 0;
     const std::string where = wisp_setting("audio_out", "ui");
     if (where == "web") {
         wisp_log("audio: pages' sound plays from the web process (settings: audio_out=web)");

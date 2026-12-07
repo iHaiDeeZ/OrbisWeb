@@ -749,6 +749,45 @@ with controller".
   (the PS4 gives one process the GPU: no GPU process). A project of its own: `docs/WEBGPU.md` (pages have
   it from v00.40, below).
 
+**The sound port's open on base and Slim consoles (v1.09).** Issues #5, #7, #10 and #17: the app ends while a video plays (CE-34878-0). Issue #10's logs (v1.07, a Slim): the web process's player started its sound, the UI took none for 200 ms, and 7 s later the UI's last line was "audio: the PS4's audio out open in the UI (port ..., the system's user 255)" -- `sceAudioOutOpen(255, ...)` had held the audio thread about 16 s, and the app ended before the next line (the port's state). On the Pro both lines come in the same millisecond. v1.09 logs the console (Pro or not) and firmware at start, logs every step of the open before it runs with its time, tries the console's user first from then on when the open with 255 fails or takes over 2 s, and no longer sets the port's volume (a new port is at 0 dB already) or reads its state unless Diagnostics' "Set the sound port's volume" / "Read the sound port's state" are on. Not yet known which call ends the app: the next log from a base or Slim console says.
+
+**What WPE leaves to the browser; downloads on trial; the browser spoofer (v1.08).** User: "stay with WebKit, but
+tackle all the issues, try to make it work for all websites and all scenarios", then "also add browser spoofer". An audit
+of the WebKit signals OrbisWeb handled found five that WPE leaves to the browser and OrbisWeb had never connected, each with
+a default that quietly breaks pages: `script-dialog` (alert passed by unseen, confirm answered Cancel, prompt nothing, so an
+"Are you sure?" before a download or a delete never went on), `show-option-menu` (a `<select>` opened no list),
+`run-file-chooser` (every upload cancelled), `authenticate` (HTTP logins refused) and `permission-request` (everything
+refused). One choice overlay (Overlay::Choice: a title, a message, rows, scrolled with L1/R1, the right stick or the
+wheel; the ones waiting go in line, and one hidden by another overlay comes back, since a page's script waits on it) now
+answers alert / confirm / "Leave this page?", `<select>` lists (group labels, disabled options, the current one marked),
+the file to upload (Downloads, /data, the USB drives, folders down and up) and pop-ups; prompt() and HTTP logins use the
+PS4 keyboard (the password masked). Permissions Chrome gives without asking are given (storage access for embedded logins,
+pointer lock, device names); location, camera, notifications and DRM stay refused, and each is logged.
+
+Downloads: v1.07 cancelled WebKit's download as soon as it handed the link to aria2, which then asked for it again, and a
+link good for one request, a form's download (POST) or a server that refuses a second asker was lost. Now a page's
+download is on trial: WebKit's own goes on into `<file>.part` while aria2 starts; aria2's first bytes cancel WebKit's (as
+before), aria2 failing first leaves WebKit's as the download (nothing asked for twice), and WebKit finishing first keeps
+its file and withdraws aria2's (dm::add's ticket, Host::trial_result, dm::withdraw). Form downloads go to WebKit alone, and
+`Content-Disposition: attachment` is a download whatever the file is (a text file, picture, PDF or video was shown as a
+page).
+
+Also: `requestIdleCallback` on (WebKit's feature; 58 "not a function" errors in one evening's logs). The pop-up blocker
+(issue #3, ads opening at every click): pop-ups no click opened are blocked; links' new tabs and the page's own site's
+pop-ups open; another site's pop-up from a click opens behind the page and asks (Open / Block / Always allow on this
+site, kept in sites.tsv's fifth column; Settings: Pop-ups). The screen margin (issues #19, #20: TVs that cut the edges
+off): the finished frame shrunk into the middle as it goes to the screen, by default as the PS4's own Display Area
+setting says (sceSystemServiceGetDisplaySafeAreaInfo). Issue #8 (installing Ajar crashed OrbisWeb): a content script with
+`world: "MAIN"` went to webkit_user_script_new_for_world with no world, which returned NULL; it is webkit_user_script_new now.
+
+The browser spoofer (Settings: Browser to look like): Safari on a Mac (the default, and the one the engine matches),
+Chrome on Windows or a Mac, Edge, Firefox, Chrome on Android, Safari on an iPhone, the PS4's own browser, or a user agent of
+one's own. For the Chrome family the page world also gets what scripts read beside the user agent (navigator.userAgentData
+with its high-entropy values, navigator.vendor "Google Inc.", window.chrome); navigator.platform already follows the user
+agent (WebKit patch). navigator.deviceMemory, which OrbisWeb gave every page since v00.44, is now told only while it looks
+like Chrome (device_memory "auto"): a Safari with Chrome's deviceMemory is the kind of mixture human checks look for, and
+Cloudflare's full-page check runs on the site's own address, where the injection went (issues #21, #22).
+
 **Extension pages without CORS, fallback proxies (v1.07).** User, after v1.06: "same issue". The TLS fix held (no
 certificate errors), and UltraSurf's check now reached its proxy: web.log had http://10.11.0.2:7000/_test_ answered
 200 and 205 (any status under 400 means connected to UltraSurf), but WebKit threw the answers away ("Origin

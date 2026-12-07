@@ -47,6 +47,9 @@ struct Host {
                        std::function<void(bool, const std::string &)> done)> ask_text;
     // something changed that the browser should draw again (the toolbar's badge, the page)
     std::function<void()> redraw;
+    // (v1.08) a page's download on trial (add with a ticket): whether aria2 got its first bytes (true) or failed
+    // before any (false), said once
+    std::function<void(int ticket, bool started)> trial_result;
 };
 
 // The engine: aria2's session, with the downloads the last run left (its session file)
@@ -60,12 +63,20 @@ bool running();
 bool can_take(const std::string &uri);
 // A download for aria2: its link, the request's headers ("Cookie: ...", "Referer: ..."), the file's
 // name ("" for the server's / the link's)
-void add(const std::string &uri, const std::vector<std::string> &headers, const std::string &file_name);
+//
+// (v1.08) ticket != 0: a page's download on trial. WebKit's own download of it goes on beside aria2's until
+// Host::trial_result says how aria2 did: started, WebKit's is cancelled; failed (a link good for one request,
+// a form's download, a server that refuses a second asker), aria2's leaves the list and WebKit's is the
+// download, nothing asked for twice. withdraw(ticket): WebKit's finished first; aria2's copy and files go.
+void add(const std::string &uri, const std::vector<std::string> &headers, const std::string &file_name, int ticket = 0);
+void withdraw(int ticket);
 
 // Downloads WebKit's downloader runs, in the same list: their id
 int external_start(const std::string &name, const std::string &path);
 void external_progress(int id, double fraction, int64_t bytes);
 void external_done(int id, bool ok, const std::string &error);
+// (v1.08) its file renamed (a trial's "<file>.part" when done)
+void external_path(int id, const std::string &path);
 
 // The page (the Downloads tab): shown, hidden, its input and drawing (as Files')
 void show();

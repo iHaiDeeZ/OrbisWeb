@@ -50,6 +50,7 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <ps4_kit.h>
@@ -139,7 +140,7 @@ struct ExtButton {
     ps4ui::Image icon;
 };
 
-enum class Overlay { None, Menu, Downloads, Extensions, Context, Addresses, Tabs, LoginOffer };
+enum class Overlay { None, Menu, Downloads, Extensions, Context, Addresses, Tabs, LoginOffer, Choice };
 
 // (v1.01) a tab closed lately, for Reopen closed tab (Ctrl+Shift+T): its address, title and WebKit's session state
 struct ClosedTab {
@@ -150,6 +151,18 @@ struct ClosedTab {
 // (v1.01) a login a page sent, waiting for the user's answer (Save / Not now / Never for this site)
 struct LoginOffer {
     std::string origin, user, password;
+};
+
+// (v1.08) A question over the page with a list of answers: a page's alert / confirm / "leave this page?",
+// a <select>'s options, the file to upload, a pop-up to allow. done(row), -1 for none (Circle, a click
+// outside); header rows (a <select>'s group labels) and disabled ones can't be chosen.
+struct ChoiceBox {
+    std::string title, message;
+    std::vector<std::string> rows;
+    std::vector<uint8_t> header, disabled, marked;   // per row (marked: the page's current choice)
+    int index = 0, scroll = 0;
+    GObject *owner = nullptr;                          // the WebKit object it answers (an option menu), if any
+    std::function<void(int)> done;
 };
 
 struct State {
@@ -265,6 +278,9 @@ struct State {
     // (v1.01) a login waiting for an answer, and the row chosen
     LoginOffer login_offer;
     int login_index = 0;
+    // (v1.08) the question shown (Overlay::Choice) and the ones waiting behind it
+    ChoiceBox choice;
+    std::deque<ChoiceBox> choice_queue;
     // (v1.01) what the session file was last written with (save_session)
     std::string session_written;
 };
@@ -701,6 +717,8 @@ void forget_tab(int index);
 void open_files_tab(const std::string &folder);
 void open_local_file(const std::string &path);
 void ask_text(const std::string &title, const std::string &initial, std::function<void(bool, const std::string &)> done);
+void ask_secret(const std::string &title, std::function<void(bool, const std::string &)> done);   // (v1.08) a password
+void open_choice(ChoiceBox box);
 void set_fullscreen(bool on);
 void page_fullscreen(WebKitWebView *view, bool on);
 void leave_page_fullscreen();
@@ -719,6 +737,7 @@ struct Site {
     double zoom = 0;
     bool mobile = false;
     bool ads = false;   // (v1.04) ads allowed: the built-in ad blocker leaves the site's pages alone
+    bool popups = false;   // (v1.08) its pop-ups to other sites open without asking
 };
 std::map<std::string, Site> g_sites;
 bool g_sites_loaded = false;
@@ -735,9 +754,9 @@ void load_sites()
         char line[700], host[512];
         while (fgets(line, sizeof line, f)) {
             double zoom = 0;
-            int mobile = 0, ads = 0;   // (the ads column came in v1.04)
-            if (sscanf(line, "%511s %lf %d %d", host, &zoom, &mobile, &ads) >= 3)
-                g_sites[host] = {zoom, mobile != 0, ads != 0};
+            int mobile = 0, ads = 0, popups = 0;   // (the ads column came in v1.04, popups in v1.08)
+            if (sscanf(line, "%511s %lf %d %d %d", host, &zoom, &mobile, &ads, &popups) >= 3)
+                g_sites[host] = {zoom, mobile != 0, ads != 0, popups != 0};
         }
         fclose(f);
     }
@@ -748,8 +767,9 @@ void save_sites()
     const std::string temp = std::string(SITES_FILE) + ".new";
     if (FILE *f = fopen(temp.c_str(), "w")) {
         for (const auto &[host, site] : g_sites)
-            if (site.zoom > 0 || site.mobile || site.ads)
-                fprintf(f, "%s\t%.2f\t%d\t%d\n", host.c_str(), site.zoom, site.mobile ? 1 : 0, site.ads ? 1 : 0);
+            if (site.zoom > 0 || site.mobile || site.ads || site.popups)
+                fprintf(f, "%s\t%.2f\t%d\t%d\t%d\n", host.c_str(), site.zoom, site.mobile ? 1 : 0, site.ads ? 1 : 0,
+                    site.popups ? 1 : 0);
         fclose(f);
         rename(temp.c_str(), SITES_FILE);
     }
@@ -1270,10 +1290,345 @@ void on_hover(WebKitWebView *, WebKitHitTestResult *hit, guint, gpointer)
     }
 }
 
-WebKitWebView *on_create(WebKitWebView *view, WebKitNavigationAction *, gpointer)
+WebKitWebView *on_create(WebKitWebView *view, WebKitNavigationAction *action, gpointer)
 {
     // window.open / target=_blank: a new tab, related to its opener (same web process, window.opener)
-    return new_tab("", view, true);
+    // (v1.08) the pop-up blocker (settings: popups): a page's pop-up that no click opened is blocked; a link's
+    // new tab (target=_blank) and the page's own site's pop-ups open; one to another site from a click (the
+    // ads that open at every click, issue #3) opens behind the page and asks: Open / Block / Always on this site
+    const std::string mode = wisp_setting("popups", "ask");
+    if (mode == "allow" || !action)
+        return new_tab("", view, true);
+    const char *from_uri = webkit_web_view_get_uri(view);
+    const std::string from = page_host(from_uri ? from_uri : "");
+    WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+    const char *to_uri = request ? webkit_uri_request_get_uri(request) : nullptr;
+    const std::string to = page_host(to_uri ? to_uri : "");
+    const bool link = webkit_navigation_action_get_navigation_type(action) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED;
+    const bool click = webkit_navigation_action_is_user_gesture(action);
+    if (!click && !link) {
+        toast("Pop-up blocked" + (to.empty() ? std::string() : ": " + to) + " (Settings > Pop-ups)");
+        wisp_log("popup: blocked (no click) from %s to %s", from.c_str(), to_uri ? to_uri : "(none)");
+        return nullptr;
+    }
+    const auto site_of_host = [](std::string h) {
+        // the last two labels (three for a short second-level one: co.uk, com.my): near enough a registrable domain
+        std::vector<std::string> parts;
+        for (size_t start = 0;;) {
+            const size_t dot = h.find('.', start);
+            parts.push_back(h.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+            if (dot == std::string::npos)
+                break;
+            start = dot + 1;
+        }
+        size_t keep = parts.size() >= 3 && parts[parts.size() - 2].size() <= 3 && parts.back().size() == 2 ? 3 : 2;
+        keep = std::min(keep, parts.size());
+        std::string out;
+        for (size_t i = parts.size() - keep; i < parts.size(); i++)
+            out += (out.empty() ? "" : ".") + parts[i];
+        return out;
+    };
+    if (link || to.empty() || site_of_host(to) == site_of_host(from) || site_of(from).popups)
+        return new_tab("", view, true);
+    if (mode == "block") {
+        toast("Pop-up blocked: " + to + " (Settings > Pop-ups)");
+        return nullptr;
+    }
+    WebKitWebView *popup = new_tab("", view, false);
+    if (!popup)
+        return nullptr;
+    ChoiceBox box;
+    box.title = from + " wants to open a new tab";
+    box.message = to;
+    box.rows = { "Open it", "Block it", "Always allow pop-ups on " + from };
+    GObject *held = G_OBJECT(g_object_ref(popup));
+    box.done = [held, from](int row) {
+        WebKitWebView *v = WEBKIT_WEB_VIEW(held);
+        const int i = tab_index(v);
+        if (row == 2) {
+            g_sites[from].popups = true;
+            save_sites();
+        }
+        if (i >= 0) {
+            if (row == 0 || row == 2)
+                activate(i);
+            else
+                webkit_web_view_try_close(v);
+        }
+        g_object_unref(held);
+    };
+    open_choice(std::move(box));
+    return popup;
+}
+
+// --- (v1.08) What WPE leaves to the browser, and OrbisWeb had left undone --------------------------------
+
+// The choice overlay: one shown, the others in line
+void open_choice(ChoiceBox box)
+{
+    if (box.rows.empty())
+        box.rows = { "OK" };
+    box.header.resize(box.rows.size());
+    box.disabled.resize(box.rows.size());
+    box.marked.resize(box.rows.size());
+    if (box.index < 0 || box.index >= static_cast<int>(box.rows.size()) || box.header[box.index] || box.disabled[box.index]) {
+        box.index = 0;
+        while (box.index < static_cast<int>(box.rows.size()) - 1 && (box.header[box.index] || box.disabled[box.index]))
+            box.index++;
+    }
+    if (S.overlay == Overlay::Choice) {
+        S.choice_queue.push_back(std::move(box));
+        return;
+    }
+    S.choice = std::move(box);
+    S.overlay = Overlay::Choice;
+    S.dirty = true;
+}
+
+void choice_answer(int row)
+{
+    auto done = std::move(S.choice.done);
+    S.choice = {};
+    S.overlay = Overlay::None;
+    S.dirty = true;
+    if (done)
+        done(row);
+    if (S.overlay == Overlay::None && !S.choice_queue.empty()) {
+        S.choice = std::move(S.choice_queue.front());
+        S.choice_queue.pop_front();
+        S.overlay = Overlay::Choice;
+    }
+}
+
+// alert, confirm, prompt and "leave this page?": WPE showed none of them (alert passed by, confirm answered
+// Cancel, prompt nothing: "Are you sure?" before a download or a delete never went on)
+gboolean on_script_dialog(WebKitWebView *view, WebKitScriptDialog *dialog, gpointer)
+{
+    const char *uri = webkit_web_view_get_uri(view);
+    const std::string host = page_host(uri ? uri : "");
+    const WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(dialog);
+    const char *message = webkit_script_dialog_get_message(dialog);
+    webkit_script_dialog_ref(dialog);
+    if (type == WEBKIT_SCRIPT_DIALOG_PROMPT) {
+        const char *initial = webkit_script_dialog_prompt_get_default_text(dialog);
+        ask_text((host.empty() ? std::string("The page") : host) + ": " + (message ? message : ""), initial ? initial : "",
+            [dialog](bool ok, const std::string &text) {
+                if (ok)
+                    webkit_script_dialog_prompt_set_text(dialog, text.c_str());
+                webkit_script_dialog_close(dialog);
+                webkit_script_dialog_unref(dialog);
+            });
+        return TRUE;
+    }
+    ChoiceBox box;
+    box.title = (host.empty() ? std::string("This page") : host) + " says";
+    box.message = message ? message : "";
+    if (type == WEBKIT_SCRIPT_DIALOG_ALERT) {
+        box.rows = { "OK" };
+    } else if (type == WEBKIT_SCRIPT_DIALOG_CONFIRM) {
+        box.rows = { "OK", "Cancel" };
+    } else {   // WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM
+        box.title = "Leave this page?";
+        box.message = "Changes you made may not be saved.";
+        box.rows = { "Leave", "Stay" };
+    }
+    box.done = [dialog, type](int row) {
+        if (type == WEBKIT_SCRIPT_DIALOG_CONFIRM || type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM)
+            webkit_script_dialog_confirm_set_confirmed(dialog, row == 0);
+        webkit_script_dialog_close(dialog);
+        webkit_script_dialog_unref(dialog);
+    };
+    open_choice(std::move(box));
+    return TRUE;
+}
+
+// A <select>'s list: WPE draws none (a drop-down list didn't open at all)
+void on_option_menu_closed(WebKitOptionMenu *menu, gpointer)
+{
+    g_object_set_data(G_OBJECT(menu), "wisp-closed", GINT_TO_POINTER(1));
+    if (S.overlay == Overlay::Choice && S.choice.owner == G_OBJECT(menu))
+        choice_answer(-1);
+}
+
+gboolean on_show_option_menu(WebKitWebView *, WebKitOptionMenu *menu, WebKitRectangle *, gpointer)
+{
+    ChoiceBox box;
+    box.title = "Choose";
+    const guint n = webkit_option_menu_get_n_items(menu);
+    for (guint i = 0; i < n; i++) {
+        WebKitOptionMenuItem *item = webkit_option_menu_get_item(menu, i);
+        const char *label = webkit_option_menu_item_get_label(item);
+        const bool group = webkit_option_menu_item_is_group_label(item);
+        box.rows.push_back(std::string(webkit_option_menu_item_is_group_child(item) ? "   " : "") + (label ? label : ""));
+        box.header.push_back(group);
+        box.disabled.push_back(!webkit_option_menu_item_is_enabled(item));
+        box.marked.push_back(webkit_option_menu_item_is_selected(item));
+        if (webkit_option_menu_item_is_selected(item))
+            box.index = static_cast<int>(i);
+    }
+    g_object_ref(menu);
+    g_signal_connect(menu, "close", G_CALLBACK(on_option_menu_closed), nullptr);
+    box.owner = G_OBJECT(menu);
+    box.done = [menu](int row) {
+        const bool closed = g_object_get_data(G_OBJECT(menu), "wisp-closed") != nullptr;
+        if (!closed) {
+            if (row >= 0)
+                webkit_option_menu_activate_item(menu, static_cast<guint>(row));
+            g_signal_handlers_disconnect_by_func(menu, reinterpret_cast<gpointer>(on_option_menu_closed), nullptr);
+            webkit_option_menu_close(menu);
+        }
+        g_object_unref(menu);
+    };
+    open_choice(std::move(box));
+    return TRUE;
+}
+
+// <input type=file>: a file from Downloads, /data or a USB drive (WPE cancelled every upload)
+void choose_file_in(WebKitFileChooserRequest *request, const std::string &dir)
+{
+    ChoiceBox box;
+    std::vector<std::string> paths;
+    if (dir.empty()) {
+        box.title = "Upload a file from";
+        for (const std::string &place : { wisp_download_folder(), std::string(WISP_DATA "/Downloads"), std::string("/data") }) {
+            struct stat st;
+            if (stat(place.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+                std::find(paths.begin(), paths.end(), place) == paths.end()) {
+                paths.push_back(place);
+                box.rows.push_back(place);
+            }
+        }
+        for (int i = 0; i < 8; i++) {
+            const std::string usb = "/mnt/usb" + std::to_string(i);
+            struct stat st;
+            if (stat(usb.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                paths.push_back(usb);
+                box.rows.push_back("USB drive " + std::to_string(i) + " (" + usb + ")");
+            }
+        }
+    } else {
+        box.title = "Upload a file";
+        box.message = dir;
+        paths.push_back("");
+        box.rows.push_back("Other places");
+        std::vector<std::pair<std::string, bool>> entries;
+        if (DIR *d = opendir(dir.c_str())) {
+            while (dirent *e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name == "." || name == ".." || name[0] == '.')
+                    continue;
+                struct stat st;
+                if (stat((dir + "/" + name).c_str(), &st) != 0)
+                    continue;
+                entries.emplace_back(name, S_ISDIR(st.st_mode));
+                if (entries.size() >= 500)
+                    break;
+            }
+            closedir(d);
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+            return a.second != b.second ? a.second : strcasecmp(a.first.c_str(), b.first.c_str()) < 0;
+        });
+        if (dir != "/" && dir.find('/', 1) != std::string::npos) {
+            paths.push_back(dir.substr(0, dir.find_last_of('/')));
+            box.rows.push_back("..  (up a folder)");
+        }
+        for (const auto &[name, folder] : entries) {
+            paths.push_back(dir + "/" + name + (folder ? "/" : ""));
+            box.rows.push_back(name + (folder ? "/" : ""));
+        }
+        box.index = 1;
+    }
+    box.done = [request, paths](int row) {
+        if (row < 0 || row >= static_cast<int>(paths.size())) {
+            webkit_file_chooser_request_cancel(request);
+            g_object_unref(request);
+            return;
+        }
+        std::string path = paths[row];
+        if (path.empty() || path.back() == '/' || path.find('/', 1) == std::string::npos || row < 0) {
+            if (!path.empty() && path.back() == '/')
+                path.pop_back();
+            choose_file_in(request, path);   // (a place or a folder: its files)
+            return;
+        }
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            choose_file_in(request, path);
+            return;
+        }
+        const char *files[] = { path.c_str(), nullptr };
+        webkit_file_chooser_request_select_files(request, files);
+        g_object_unref(request);
+        toast("Uploading " + path.substr(path.find_last_of('/') + 1));
+    };
+    open_choice(std::move(box));
+}
+
+gboolean on_file_chooser(WebKitWebView *, WebKitFileChooserRequest *request, gpointer)
+{
+    g_object_ref(request);
+    choose_file_in(request, wisp_download_folder());
+    return TRUE;
+}
+
+// A site's own login box (HTTP authentication, a router's page): user name, then password (WPE refused them)
+gboolean on_authenticate(WebKitWebView *, WebKitAuthenticationRequest *request, gpointer)
+{
+    const WebKitAuthenticationScheme scheme = webkit_authentication_request_get_scheme(request);
+    if (scheme == WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_REQUESTED ||
+        scheme == WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_PIN_REQUESTED ||
+        scheme == WEBKIT_AUTHENTICATION_SCHEME_SERVER_TRUST_EVALUATION_REQUESTED)
+        return FALSE;
+    g_object_ref(request);
+    const char *host = webkit_authentication_request_get_host(request);
+    const char *realm = webkit_authentication_request_get_realm(request);
+    const std::string where = std::string(host ? host : "The site") + (realm && *realm ? std::string(" (") + realm + ")" : "");
+    if (webkit_authentication_request_is_retry(request))
+        toast("The user name or password was not accepted");
+    ask_text("User name for " + where, "", [request, where](bool ok, const std::string &user) {
+        if (!ok) {
+            webkit_authentication_request_cancel(request);
+            g_object_unref(request);
+            return;
+        }
+        // (the keyboard closes before it can open again: the password asked for on the next turn)
+        auto *pending = new std::pair<WebKitAuthenticationRequest *, std::string>(request, user);
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto *p = static_cast<std::pair<WebKitAuthenticationRequest *, std::string> *>(data);
+            WebKitAuthenticationRequest *r = p->first;
+            const std::string name = p->second;
+            delete p;
+            ask_secret("Password for " + name, [r, name](bool ok2, const std::string &password) {
+                if (ok2) {
+                    WebKitCredential *credential = webkit_credential_new(name.c_str(), password.c_str(), WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
+                    webkit_authentication_request_authenticate(r, credential);
+                    webkit_credential_free(credential);
+                } else {
+                    webkit_authentication_request_cancel(r);
+                }
+                g_object_unref(r);
+            });
+            return G_SOURCE_REMOVE;
+        }, pending, nullptr);
+    });
+    return TRUE;
+}
+
+// Permissions: what Chrome gives without asking is given (storage for a site's embedded logins and checks,
+// pointer lock for games, device names); the rest (location, camera, notifications, DRM)
+// stays refused, as WPE did, and is logged
+gboolean on_permission_request(WebKitWebView *view, WebKitPermissionRequest *request, gpointer)
+{
+    const char *uri = webkit_web_view_get_uri(view);
+    if (WEBKIT_IS_WEBSITE_DATA_ACCESS_PERMISSION_REQUEST(request) || WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST(request) || WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) {
+        webkit_permission_request_allow(request);
+        wisp_log("permission: %s allowed for %s", G_OBJECT_TYPE_NAME(request), uri ? uri : "");
+        return TRUE;
+    }
+    wisp_log("permission: %s refused for %s", G_OBJECT_TYPE_NAME(request), uri ? uri : "");
+    webkit_permission_request_deny(request);
+    return TRUE;
 }
 
 // (v1.01) A tab gone, kept for Reopen closed tab (the session's reference is taken: the list owns it)
@@ -1335,6 +1690,20 @@ gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *decision, W
     }
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         auto *response = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        // (v1.08) "Content-Disposition: attachment" is a download whatever the file is: a server sending a text
+        // file, a picture, a PDF or a video to be saved had it shown as a page instead (Chrome saves it)
+        if (WebKitURIResponse *r = webkit_response_policy_decision_get_response(response)) {
+            if (SoupMessageHeaders *headers = webkit_uri_response_get_http_headers(r)) {
+                char *disposition = nullptr;
+                if (soup_message_headers_get_content_disposition(headers, &disposition, nullptr) && disposition &&
+                    g_ascii_strcasecmp(disposition, "attachment") == 0) {
+                    g_free(disposition);
+                    webkit_policy_decision_download(decision);
+                    return TRUE;
+                }
+                g_free(disposition);
+            }
+        }
         if (!webkit_response_policy_decision_is_mime_type_supported(response)) {
             // a local file no page shows (a file:// address typed, or a link in a local page): a download
             // would only copy it into Downloads
@@ -2055,6 +2424,106 @@ void login_answer(int choice)   // 0 save, 1 not now, 2 never for this site
     S.dirty = true;
 }
 
+// (v1.08) The browser spoofer (settings: browser_identity): which browser OrbisWeb tells sites it is. The user
+// agent, and for the Chrome family what scripts read beside it (navigator.userAgentData, navigator.vendor,
+// window.chrome, navigator.deviceMemory), so a page sees one browser and not a mix (a Safari with Chrome's
+// deviceMemory is what human checks look for). Safari on a Mac stays the default: the engine is WebKit.
+struct Identity {
+    const char *key, *agent;
+    bool chrome;          // the Chrome family (Chrome, Edge): Chrome's script-side names too
+    const char *brand;    // its userAgentData brand
+    bool mobile;
+    const char *platform; // its userAgentData platform
+};
+constexpr const char *SAFARI_MAC_AGENT =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+const Identity IDENTITIES[] = {
+    { "safari_mac", SAFARI_MAC_AGENT, false, "", false, "" },
+    { "chrome_windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+      true, "Google Chrome", false, "Windows" },
+    { "chrome_mac", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+      true, "Google Chrome", false, "macOS" },
+    { "edge_windows",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0",
+      true, "Microsoft Edge", false, "Windows" },
+    { "firefox_windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0", false, "", false, "" },
+    { "chrome_android",
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+      true, "Google Chrome", true, "Android" },
+    { "safari_iphone",
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1",
+      false, "", false, "" },
+    { "ps4", "Mozilla/5.0 (PlayStation 4 13.00) AppleWebKit/605.1.15 (KHTML, like Gecko)", false, "", false, "" },
+};
+
+// the identity chosen; one who set a user agent of their own before v1.08 keeps it ("custom")
+std::string identity_key()
+{
+    return wisp_setting("browser_identity", std::string(wisp_setting("user-agent", "")).empty() ? "safari_mac" : "custom");
+}
+
+const Identity &identity()
+{
+    const std::string key = identity_key();
+    for (const Identity &i : IDENTITIES)
+        if (key == i.key)
+            return i;
+    return IDENTITIES[0];
+}
+
+// the user agent of the identity chosen ("custom": the user-agent setting, Safari's when it is empty)
+std::string identity_agent()
+{
+    if (identity_key() == "custom") {
+        const std::string own = wisp_setting("user-agent", "");
+        return own.empty() ? std::string(SAFARI_MAC_AGENT) : own;
+    }
+    return identity().agent;
+}
+
+bool identity_is_chrome()
+{
+    if (identity_key() == "custom")
+        return identity_agent().find("Chrome/") != std::string::npos;
+    return identity().chrome;
+}
+
+// the script-side names of the Chrome family, before the page's own scripts (page world, every frame)
+std::string identity_script()
+{
+    if (!identity_is_chrome())
+        return identity_key() == "firefox_windows"
+            ? "(function(){try{Object.defineProperty(Navigator.prototype,'vendor',{get:()=>'',configurable:true});}catch(e){}})();"
+            : "";
+    const Identity &id = identity_key() == "custom" ? IDENTITIES[1] : identity();
+    std::string brand = id.brand, platform = id.platform;
+    std::string js = R"JS((function(){
+if (location.protocol === 'chrome-extension:' || window.__orbiswebIdentity) return;
+window.__orbiswebIdentity = 1;
+const brands = [{brand:'Chromium',version:'155'},{brand:'__BRAND__',version:'155'},{brand:'Not?A_Brand',version:'24'}];
+const mobile = __MOBILE__, platform = '__PLATFORM__';
+const data = {brands, mobile, platform,
+  getHighEntropyValues(hints) { return Promise.resolve({brands, mobile, platform, architecture:'x86', bitness:'64', model:'',
+    platformVersion: platform === 'Windows' ? '15.0.0' : '15.6.0', uaFullVersion:'155.0.7000.0',
+    fullVersionList: brands.map(b => ({brand:b.brand, version:b.version + '.0.7000.0'}))}); },
+  toJSON() { return {brands, mobile, platform}; }};
+const def = (o, k, v) => { try { Object.defineProperty(o, k, {get: () => v, configurable: true}); } catch (e) {} };
+def(Navigator.prototype, 'userAgentData', data);
+def(Navigator.prototype, 'vendor', 'Google Inc.');
+if (!window.chrome) window.chrome = {app: {isInstalled: false, getDetails() { return null; }, getIsInstalled() { return false; }},
+  runtime: {}, loadTimes() { return {}; }, csi() { return {}; }};
+})();)JS";
+    const auto put = [&](const std::string &marker, const std::string &value) {
+        const size_t at = js.find(marker);
+        if (at != std::string::npos)
+            js.replace(at, marker.size(), value);
+    };
+    put("__BRAND__", brand);
+    put("__MOBILE__", id.mobile ? "true" : "false");
+    put("__PLATFORM__", platform);
+    return js;
+}
+
 void add_page_scripts(WebKitUserContentManager *ucm)
 {
     // (v1.01) saved logins: OrbisWeb's own script in a world of its own, and its message channel (once a manager)
@@ -2085,8 +2554,17 @@ void add_page_scripts(WebKitUserContentManager *ucm)
         webkit_user_content_manager_add_script(ucm, ruffle);
         webkit_user_script_unref(ruffle);
     }
-    // (v00.44) navigator.deviceMemory (settings: device_memory, GB; 0 leaves it out)
-    if (const int gigabytes = wisp_setting_int("device_memory", 2); gigabytes > 0) {
+    // (v1.08) the browser spoofer's script-side names (the Chrome family; Firefox's vendor)
+    if (const std::string id_js = identity_script(); !id_js.empty()) {
+        WebKitUserScript *script = webkit_user_script_new(id_js.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+    }
+    // (v00.44) navigator.deviceMemory (settings: device_memory, GB; 0 leaves it out). (v1.08) "auto", the default:
+    // told only while OrbisWeb looks like Chrome (2 GB), which has it; Safari has none
+    const std::string memory_setting = wisp_setting("device_memory", "auto");
+    if (const int gigabytes = memory_setting == "auto" ? (identity_is_chrome() ? 2 : 0) : atoi(memory_setting.c_str()); gigabytes > 0) {
         std::string source = DEVICE_MEMORY;
         static const char marker[] = "__DEVICE_MEMORY__";
         const size_t at = source.find(marker);
@@ -2187,6 +2665,12 @@ void make_view(Tab &tab, WebKitWebView *related)
     g_signal_connect(view, "close", G_CALLBACK(on_close), nullptr);
     g_signal_connect(view, "decide-policy", G_CALLBACK(on_decide_policy), nullptr);
     g_signal_connect(view, "context-menu", G_CALLBACK(on_context_menu), nullptr);
+    // (v1.08) dialogs, drop-down lists, uploads, logins and permissions (WPE leaves them to the browser)
+    g_signal_connect(view, "script-dialog", G_CALLBACK(on_script_dialog), nullptr);
+    g_signal_connect(view, "show-option-menu", G_CALLBACK(on_show_option_menu), nullptr);
+    g_signal_connect(view, "run-file-chooser", G_CALLBACK(on_file_chooser), nullptr);
+    g_signal_connect(view, "authenticate", G_CALLBACK(on_authenticate), nullptr);
+    g_signal_connect(view, "permission-request", G_CALLBACK(on_permission_request), nullptr);
     g_signal_connect(view, "enter-fullscreen", G_CALLBACK(on_enter_fullscreen), nullptr);
     g_signal_connect(view, "leave-fullscreen", G_CALLBACK(on_leave_fullscreen), nullptr);
     // (v1.01) find in page's answers
@@ -3008,9 +3492,25 @@ std::string unique_path(const std::string &name)
 // desktop download managers take a browser's downloads
 struct Handover {
     std::string uri, referer, name;
+    int ticket = 0;
 };
 
-void hand_to_dm(WebKitDownload *download, const std::string &suggested)
+// (v1.08) A page's download on trial with the download manager: WebKit's own download goes on into
+// "<file>.part" until aria2 says it got the first bytes (WebKit's is cancelled) or failed before any (WebKit's
+// is the download: a link good for one request, a form's download, a server that refuses a second asker:
+// v1.07 cancelled WebKit's first and the download was lost). WebKit finishing first keeps its file.
+struct Trial {
+    WebKitDownload *download = nullptr;   // (a reference)
+    std::string temp, name;
+    bool owned = false;                    // aria2 failed: WebKit's download is the one shown
+};
+std::map<int, Trial> g_trials;
+std::map<int, std::string> g_trials_lost;   // WebKit's copy failed while aria2 was still trying: its name
+int g_next_ticket = 0;
+
+int trial_of(WebKitDownload *download) { return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "wisp-trial")); }
+
+void hand_to_dm(WebKitDownload *download, const std::string &suggested, int ticket)
 {
     WebKitURIRequest *request = webkit_download_get_request(download);
     const char *uri = request ? webkit_uri_request_get_uri(request) : nullptr;
@@ -3020,12 +3520,10 @@ void hand_to_dm(WebKitDownload *download, const std::string &suggested)
     if (WebKitURIResponse *response = webkit_download_get_response(download))
         if (const char *final_uri = webkit_uri_response_get_uri(response); final_uri && *final_uri && dm::can_take(final_uri))
             uri = final_uri;
-    auto *handover = new Handover { uri ? uri : "", "", suggested };
+    auto *handover = new Handover { uri ? uri : "", "", suggested, ticket };
     if (WebKitWebView *view = webkit_download_get_web_view(download))
         if (const char *page = webkit_web_view_get_uri(view))
             handover->referer = page;
-    g_object_set_data(G_OBJECT(download), "wisp-dm", GINT_TO_POINTER(1));
-    webkit_download_cancel(download);
     WebKitCookieManager *cookies = webkit_network_session_get_cookie_manager(S.session);
     webkit_cookie_manager_get_cookies(cookies, handover->uri.c_str(), nullptr, +[](GObject *source, GAsyncResult *result, gpointer data) {
         auto *h = static_cast<Handover *>(data);
@@ -3046,7 +3544,7 @@ void hand_to_dm(WebKitDownload *download, const std::string &suggested)
         if (!h->referer.empty())
             headers.push_back("Referer: " + h->referer);
         headers.push_back("Accept: */*");   // (headers mark a page's download: it may go back to WebKit)
-        dm::add(h->uri, headers, h->name);
+        dm::add(h->uri, headers, h->name, h->ticket);
         wisp_log("download handed to the download manager: %s (%zu cookies' worth, referer %s)", h->uri.c_str(),
             cookie.size(), h->referer.c_str());
         const std::string note = wisp_download_fallback_note();
@@ -3055,14 +3553,70 @@ void hand_to_dm(WebKitDownload *download, const std::string &suggested)
     }, handover);
 }
 
+Download *download_of(WebKitDownload *download);
+
+// (v1.08) WebKit's download, aria2's failed: shown in the lists from now, as one WebKit took from the start
+void own_trial(int ticket)
+{
+    auto it = g_trials.find(ticket);
+    if (it == g_trials.end() || it->second.owned)
+        return;
+    Trial &t = it->second;
+    t.owned = true;
+    Download entry;
+    entry.path = t.temp;
+    entry.name = t.name;
+    entry.progress = webkit_download_get_estimated_progress(t.download);
+    S.downloads.push_back(entry);
+    g_object_set_data(G_OBJECT(t.download), "wisp-index", GINT_TO_POINTER(static_cast<int>(S.downloads.size())));
+    g_object_set_data(G_OBJECT(t.download), "wisp-dm-id", GINT_TO_POINTER(dm::external_start(t.name, t.temp)));
+    wisp_log("download: the download manager could not start %s; the browser's own download of it goes on", t.name.c_str());
+}
+
+void on_trial_result(int ticket, bool started)
+{
+    auto it = g_trials.find(ticket);
+    if (it == g_trials.end()) {
+        // (WebKit's finished first and is dealt with, or failed first: then this was the last chance)
+        if (auto lost = g_trials_lost.find(ticket); lost != g_trials_lost.end()) {
+            if (!started)
+                toast("Download failed: " + lost->second);
+            g_trials_lost.erase(lost);
+        }
+        return;
+    }
+    if (started) {
+        Trial t = it->second;
+        g_trials.erase(it);
+        g_object_set_data(G_OBJECT(t.download), "wisp-dm", GINT_TO_POINTER(1));
+        webkit_download_cancel(t.download);
+        unlink(t.temp.c_str());
+        g_object_unref(t.download);
+    } else {
+        own_trial(ticket);
+    }
+}
+
 gboolean on_decide_destination(WebKitDownload *download, char *suggested, gpointer)
 {
     const bool install = g_object_get_data(G_OBJECT(download), "wisp-install") != nullptr;
     const bool by_browser = g_object_get_data(G_OBJECT(download), "wisp-browser") != nullptr;
     WebKitURIRequest *request = webkit_download_get_request(download);
     const char *uri = request ? webkit_uri_request_get_uri(request) : nullptr;
-    if (!install && !by_browser && uri && dm::running() && dm::can_take(uri)) {
-        hand_to_dm(download, suggested ? suggested : "");
+    // (v1.08) a form's download (POST) is WebKit's: the download manager could only ask for it again with GET
+    const char *method = request ? webkit_uri_request_get_http_method(request) : nullptr;
+    const bool get = !method || g_ascii_strcasecmp(method, "GET") == 0;
+    if (!install && !by_browser && uri && get && dm::running() && dm::can_take(uri)) {
+        const std::string name = suggested && *suggested ? suggested : "download";
+        const int ticket = ++g_next_ticket;
+        Trial trial;
+        trial.download = WEBKIT_DOWNLOAD(g_object_ref(download));
+        trial.temp = unique_path(name + ".part");
+        trial.name = name;
+        webkit_download_set_destination(download, trial.temp.c_str());
+        g_object_set_data(G_OBJECT(download), "wisp-trial", GINT_TO_POINTER(ticket));
+        g_trials[ticket] = trial;
+        hand_to_dm(download, name, ticket);
         return TRUE;
     }
     // WebKit's own downloader (blob: and data: links, an extension's package, a server that refused
@@ -3104,6 +3658,35 @@ void on_download_finished(WebKitDownload *download, gpointer)
 {
     if (g_object_get_data(G_OBJECT(download), "wisp-dm"))
         return;   // (handed to the download manager: WebKit's was cancelled)
+    if (const int ticket = trial_of(download)) {
+        // (v1.08) WebKit's download of a trial is done: its file under its real name; aria2's copy, if aria2 had
+        // not failed yet, is taken back
+        auto it = g_trials.find(ticket);
+        if (it != g_trials.end()) {
+            Trial t = it->second;
+            g_trials.erase(it);
+            if (!t.owned) {
+                dm::withdraw(ticket);
+                Download entry;
+                entry.name = t.name;
+                S.downloads.push_back(entry);
+                g_object_set_data(G_OBJECT(download), "wisp-index", GINT_TO_POINTER(static_cast<int>(S.downloads.size())));
+                g_object_set_data(G_OBJECT(download), "wisp-dm-id", GINT_TO_POINTER(dm::external_start(t.name, t.temp)));
+            }
+            if (webkit_download_get_received_data_length(download) > 0 || access(t.temp.c_str(), F_OK) == 0) {
+                const std::string path = unique_path(t.name);
+                if (rename(t.temp.c_str(), path.c_str()) == 0) {
+                    if (Download *d = download_of(download)) {
+                        d->path = path;
+                        d->name = path.substr(path.find_last_of('/') + 1);
+                    }
+                    if (const int id = dm_id_of(download))
+                        dm::external_path(id, path);
+                }
+            }
+            g_object_unref(t.download);
+        }
+    }
     Download *d = download_of(download);
     if (const int id = dm_id_of(download))
         dm::external_done(id, d && !d->failed, "");
@@ -3137,6 +3720,21 @@ void on_download_failed(WebKitDownload *download, GError *error, gpointer)
 {
     if (g_object_get_data(G_OBJECT(download), "wisp-dm"))
         return;   // (its cancel: the download manager has it)
+    if (const int ticket = trial_of(download)) {
+        // (v1.08) WebKit's copy of a trial failed: its part file goes; while aria2 is still trying, aria2's is the
+        // download (its failure, if it comes, is toasted then)
+        auto it = g_trials.find(ticket);
+        if (it != g_trials.end()) {
+            Trial t = it->second;
+            g_trials.erase(it);
+            unlink(t.temp.c_str());
+            g_object_unref(t.download);
+            if (!t.owned) {
+                g_trials_lost[ticket] = t.name;
+                return;
+            }
+        }
+    }
     if (Download *d = download_of(download)) {
         d->failed = true;
         toast("Download failed: " + d->name + (error ? std::string(" (") + error->message + ")" : std::string()));
@@ -3163,6 +3761,30 @@ void mark_rows(std::vector<uint8_t> &rows, int y0, int y1)
     y1 = std::min(y1, H);
     if (y0 < y1)
         std::fill(rows.begin() + y0, rows.begin() + y1, 1);
+}
+
+// (v1.08) The screen margin: the share of the screen the picture keeps (1: all). "system": the PS4's Display
+// Area setting (Settings > Sound and Screen), asked again every few seconds
+extern "C" int sceSystemServiceGetDisplaySafeAreaInfo(void *info);
+float screen_scale()
+{
+    static float scale = 1;
+    static double asked = -10;
+    const double now = wisp_seconds();
+    if (now - asked < 3)
+        return scale;
+    asked = now;
+    const std::string margin = wisp_setting("screen_margin", "system");
+    if (margin == "system") {
+        struct {
+            float ratio;
+            uint8_t reserved[128];
+        } info {};
+        scale = sceSystemServiceGetDisplaySafeAreaInfo(&info) == 0 && info.ratio >= 0.8f && info.ratio <= 1.0f ? info.ratio : 1.0f;
+    } else {
+        scale = 1.0f - std::clamp(atoi(margin.c_str()), 0, 15) / 100.0f;
+    }
+    return scale;
 }
 
 // rows an overlay (a menu, a status line, the pointer, ...) covers in this compose (compose())
@@ -3697,6 +4319,83 @@ void draw_login_offer()
     copy_canvas(c, (W - LOGIN_W) / 2, 260);
 }
 
+// (v1.08) The choice overlay: title, message, then rows (CHOICE_SHOWN at once, scrolled to the one chosen)
+constexpr int CHOICE_W = 900, CHOICE_ROW = 54, CHOICE_SHOWN = 9;
+struct ChoiceLayout {
+    int x = 0, y = 0, w = 0, h = 0, rows_top = 0;
+};
+ChoiceLayout g_choice_at;
+
+int choice_row_at(float x, float y)
+{
+    const ChoiceLayout &l = g_choice_at;
+    if (x < l.x || x >= l.x + l.w || y < l.y + l.rows_top || y >= l.y + l.h - 16)
+        return -1;
+    const int i = S.choice.scroll + static_cast<int>(y - l.y - l.rows_top) / CHOICE_ROW;
+    return i < static_cast<int>(S.choice.rows.size()) ? i : -1;
+}
+
+bool choice_takes(int i)
+{
+    return i >= 0 && i < static_cast<int>(S.choice.rows.size()) && !S.choice.header[i] && !S.choice.disabled[i];
+}
+
+void choice_move(int step)
+{
+    const int n = static_cast<int>(S.choice.rows.size());
+    for (int i = S.choice.index + step; i >= 0 && i < n; i += step)
+        if (choice_takes(i)) {
+            S.choice.index = i;
+            break;
+        }
+    if (S.choice.index < S.choice.scroll)
+        S.choice.scroll = S.choice.index;
+    if (S.choice.index >= S.choice.scroll + CHOICE_SHOWN)
+        S.choice.scroll = S.choice.index - CHOICE_SHOWN + 1;
+    S.dirty = true;
+}
+
+void draw_choice()
+{
+    ChoiceBox &b = S.choice;
+    const int n = static_cast<int>(b.rows.size());
+    if (b.index < b.scroll)
+        b.scroll = b.index;
+    if (b.index >= b.scroll + CHOICE_SHOWN)
+        b.scroll = b.index - CHOICE_SHOWN + 1;
+    std::string message = b.message.size() > 900 ? b.message.substr(0, 900) + "..." : b.message;
+    int message_h = 0;
+    if (!message.empty()) {
+        Canvas measure(CHOICE_W, 400);
+        message_h = std::min(measure.text_wrapped(32, 30, message, 21, TEXT, CHOICE_W - 64, 30) - 30 + 14, 330);
+    }
+    const int shown = std::min(n, CHOICE_SHOWN);
+    const int rows_top = 70 + message_h;
+    const int height = rows_top + shown * CHOICE_ROW + 20;
+    Canvas c(CHOICE_W, height);
+    c.fill_round_rect(0, 0, c.width(), c.height(), 18, rgb(0x2b2c30));
+    c.text(32, 48, b.title, 26, TEXT, Weight::Bold, CHOICE_W - 64);
+    if (!message.empty())
+        c.text_wrapped(32, 86, message, 21, TEXT, CHOICE_W - 64, 30);
+    for (int k = 0; k < shown; k++) {
+        const int i = b.scroll + k;
+        const int y = rows_top + k * CHOICE_ROW;
+        if (i == b.index && choice_takes(i))
+            c.fill_round_rect(16, y, CHOICE_W - 32, CHOICE_ROW - 6, 12, HOVER);
+        const Color col = b.header[i] || b.disabled[i] ? DIM : b.marked[i] ? ACCENT : TEXT;
+        c.text(40, y + 34, b.rows[i], 22, col, b.header[i] || b.marked[i] ? Weight::Bold : Weight::Regular, CHOICE_W - 100);
+    }
+    if (n > shown) {   // where the list is
+        const int track = shown * CHOICE_ROW - 6;
+        const int bar = std::max(30, track * shown / n);
+        const int top = rows_top + (track - bar) * b.scroll / std::max(1, n - shown);
+        c.fill_round_rect(CHOICE_W - 14, top, 6, bar, 3, DIM);
+    }
+    const int x = (W - CHOICE_W) / 2, y = std::max(TOOLBAR_H + 20, (H - height) / 2);
+    g_choice_at = {x, y, CHOICE_W, height, rows_top};
+    copy_canvas(c, x, y);
+}
+
 // (v1.01) Picture in picture: the tab's page, small, at the bottom right over the others. Its place on screen,
 // for a click on it (the tab comes back)
 struct PipBox {
@@ -4099,6 +4798,9 @@ void compose(const shell::Input &in)
         memcpy(&S.compose[static_cast<size_t>(fy) * W], S.dm_pixels.data(), S.dm_pixels.size() * 4);
         overlay_rows(fy, fy + fh);
     }
+    // (v1.08) a page's question still unanswered comes back when what hid it closes (a script waits on it)
+    if (S.overlay == Overlay::None && S.choice.done)
+        S.overlay = Overlay::Choice;
     // (v1.01) picture in picture, then find in page's bar
     draw_pip();
     if (S.find_on && tab && S.overlay == Overlay::None)
@@ -4109,6 +4811,8 @@ void compose(const shell::Input &in)
         draw_tab_list();
     else if (S.overlay == Overlay::LoginOffer)
         draw_login_offer();
+    else if (S.overlay == Overlay::Choice)
+        draw_choice();
     else if (S.overlay == Overlay::Extensions)
         draw_extensions();
     else if (S.overlay == Overlay::Context)
@@ -4127,6 +4831,46 @@ void compose(const shell::Input &in)
     // the screen buffer: the runs of rows it does not have yet, in one copy each
     std::vector<uint32_t> &have = S.buffer_gen[shell::screen_back_index()];
     uint32_t *back = shell::screen_back_buffer();
+    // (v1.08) the screen margin (issues #19, #20: TVs that cut the picture's edges off): the frame shrunk into
+    // the middle, the rest black (settings: screen_margin; "system": the PS4's own Display Area setting)
+    static float g_mapped_scale = 1;   // the scale the screen buffers hold (1: the frame as it is)
+    const float scale = screen_scale();
+    if (scale >= 0.999f && g_mapped_scale < 0.999f) {   // the margin turned off: every row again, no border left
+        g_mapped_scale = 1;
+        for (auto &rows : S.buffer_gen)
+            std::fill(rows.begin(), rows.end(), 0xffffffffu);
+    }
+    if (scale < 0.999f) {
+        static std::vector<int> xmap;
+        float &mapped = g_mapped_scale;
+        static int cleared[3] = {0, 0, 0};
+        const int sw = static_cast<int>(W * scale), sh = static_cast<int>(H * scale);
+        const int ox = (W - sw) / 2, oy = (H - sh) / 2;
+        if (mapped != scale) {
+            mapped = scale;
+            xmap.resize(sw);
+            for (int x = 0; x < sw; x++)
+                xmap[x] = std::min(W - 1, static_cast<int>((x + 0.5f) / scale));
+            cleared[0] = cleared[1] = cleared[2] = 0;
+            for (auto &rows : S.buffer_gen)
+                std::fill(rows.begin(), rows.end(), 0);
+        }
+        const int b = shell::screen_back_index();
+        if (b >= 0 && b < 3 && cleared[b] != static_cast<int>(scale * 10000)) {
+            memset(back, 0, static_cast<size_t>(W) * H * 4);
+            cleared[b] = static_cast<int>(scale * 10000);
+        }
+        for (int dy = 0; dy < sh; dy++) {
+            const int sy = std::min(H - 1, static_cast<int>((dy + 0.5f) / scale));
+            if (have[dy] == S.row_gen[sy] + 1)
+                continue;
+            have[dy] = S.row_gen[sy] + 1;
+            const uint32_t *src = &S.compose[static_cast<size_t>(sy) * W];
+            uint32_t *dst = back + static_cast<size_t>(oy + dy) * W + ox;
+            for (int x = 0; x < sw; x++)
+                dst[x] = src[xmap[x]];
+        }
+    } else
     for (int y = 0; y < H;) {
         if (have[y] == S.row_gen[y]) {
             y++;
@@ -4819,6 +5563,20 @@ void apply_wasm_features()
     webkit_feature_list_unref(features);
 }
 
+// (v1.08) Web features sites use that WebKit keeps off by default off Apple's systems: requestIdleCallback
+// (58 "self.requestIdleCallback is not a function" in one evening's logs)
+void apply_compat_features()
+{
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    for (const char *id : { "RequestIdleCallback" }) {
+        if (WebKitFeature *feature = webkit_feature_list_find(features, id))
+            webkit_settings_set_feature_enabled(S.settings, feature, TRUE);
+        else
+            wisp_log("webkit: no feature %s", id);
+    }
+    webkit_feature_list_unref(features);
+}
+
 // (v00.38) The pages' own storage: navigator.storage (persist, estimate) and its origin-private file system
 // (getDirectory, file handles, the synchronous access handles Emscripten games keep their files with in a
 // worker, writable streams). WebKit has them on Apple's systems only by default; Hot Pursuit 2 and Super
@@ -4883,6 +5641,11 @@ void apply_setting(const std::string &key)
         load_gamepad_declined();
     else if (key == "upload_server")
         upload_server::apply([](const std::string &text) { toast(text); });
+    else if (key == "browser_identity" || key == "user-agent") {   // (v1.08) pages loaded from now
+        webkit_settings_set_user_agent(S.settings, identity_agent().c_str());
+        ext::refresh_tabs();
+        toast("Browser identity updated. Reload open pages to use it.");
+    }
     // (v1.01) the mobile layout's settings follow every change
     if (S.mobile_settings)
         sync_mobile_settings();
@@ -5267,6 +6030,37 @@ void handle_input(const shell::Input &in, float dt)
                 context_activate(at);
             else if (lkey == LIST_TAKE)
                 context_activate(S.ctx_index);
+            return;
+        }
+        if (S.overlay == Overlay::Choice) {   // (v1.08) a page's question, a list to choose from
+            const int at = choice_row_at(in.x, in.y);
+            if (in.moved && choice_takes(at) && at != S.choice.index)
+                S.choice.index = at, S.dirty = true;
+            if (up)
+                choice_move(-1);
+            if (down)
+                choice_move(1);
+            // a page at a time: L1 / R1, D-pad left / right; the right stick and the wheel a row at a time
+            if ((in.pressed & shell::BTN_PREV) || (in.repeat & shell::BTN_LEFT))
+                for (int k = 0; k < CHOICE_SHOWN; k++)
+                    choice_move(-1);
+            if ((in.pressed & shell::BTN_NEXT) || (in.repeat & shell::BTN_RIGHT))
+                for (int k = 0; k < CHOICE_SHOWN; k++)
+                    choice_move(1);
+            static float wheel = 0;
+            wheel += in.scroll;
+            for (; wheel >= 1; wheel -= 1)
+                choice_move(1);
+            for (; wheel <= -1; wheel += 1)
+                choice_move(-1);
+            const ChoiceLayout &l = g_choice_at;
+            const bool outside = in.x < l.x || in.x >= l.x + l.w || in.y < l.y || in.y >= l.y + l.h;
+            if (close || ((in.pressed & shell::BTN_CLICK) && outside))
+                choice_answer(-1);
+            else if ((in.pressed & shell::BTN_CLICK) && choice_takes(at))
+                choice_answer(at);
+            else if (((in.pressed & shell::BTN_CLICK) && !outside && at < 0) || lkey == LIST_TAKE)
+                choice_answer(choice_takes(S.choice.index) ? S.choice.index : -1);
             return;
         }
         if (S.overlay == Overlay::LoginOffer) {   // (v1.01) save this login?
@@ -5661,8 +6455,7 @@ void setup_webkit()
     webkit_settings_set_enable_smooth_scrolling(S.settings, wisp_setting_int("smooth_scrolling", gpu ? 1 : 0) != 0);
     webkit_settings_set_javascript_can_open_windows_automatically(S.settings, FALSE);
     // Safari's user agent: sites send WebKit browsers their Safari pages (the default names Linux/X11)
-    webkit_settings_set_user_agent(S.settings, wisp_setting("user-agent",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15"));
+    webkit_settings_set_user_agent(S.settings, identity_agent().c_str());   // (v1.08: the browser spoofer)
     // the pages' console messages (script errors among them) into web.log (menu: Page messages in the
     // log): off unless asked for since v00.16. Each message's objects are turned into text on the page's
     // thread, which Cloudflare's challenge counts as a console being open (and it logged hundreds)
@@ -5714,6 +6507,7 @@ void setup_webkit()
     }
     // WebAssembly SIMD and relaxed SIMD (v00.32; Settings > Pages and JavaScript)
     apply_wasm_features();
+    apply_compat_features();   // (v1.08)
     // the pages' own storage and file system (v00.38; Settings > Pages and JavaScript: opfs)
     {
         const int storage = apply_storage_features();
@@ -5832,6 +6626,7 @@ void setup_webkit()
     };
     dm_host.ask_text = ask_text;
     dm_host.redraw = [] { S.dirty = true; };
+    dm_host.trial_result = on_trial_result;   // (v1.08)
     dm::start(dm_host);
 
     // Wisp Player (video and music from Files and the downloads)
@@ -6000,6 +6795,16 @@ void open_local_file(const std::string &path)
 void ask_text(const std::string &title, const std::string &initial, std::function<void(bool, const std::string &)> done)
 {
     if (shell::keyboard_active() || !shell::keyboard_open(title, initial)) {
+        done(false, {});
+        return;
+    }
+    S.keyboard_for_address = false;
+    S.keyboard_done = std::move(done);
+}
+
+void ask_secret(const std::string &title, std::function<void(bool, const std::string &)> done)
+{
+    if (shell::keyboard_active() || !shell::keyboard_open(title, "", true)) {
         done(false, {});
         return;
     }

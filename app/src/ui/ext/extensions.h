@@ -69,6 +69,7 @@ void uninstall(const std::string &id);
 
 // A tab's content manager: content scripts, the API, the content rule lists (ad blocking, DNR)
 void attach_tab(int tab, WebKitUserContentManager *ucm);
+void refresh_tabs();
 void detach_tab(int tab);
 // Tab events for tabs.on*/webNavigation (url, title, status)
 void tab_created(int tab);

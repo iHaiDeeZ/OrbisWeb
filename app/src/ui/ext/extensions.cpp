@@ -644,10 +644,15 @@ void add_content_scripts(Extension &e, WebKitUserContentManager *ucm, int tab)
             for (auto &file : cs["js"].GetArray())
                 if (file.IsString())
                     source += read_text(e.dir + "/" + file.GetString()) + "\n;\n";
-            WebKitUserScript *script = webkit_user_script_new_for_world(source.c_str(), frames, when,
-                main_world ? nullptr : world.c_str(), allow.get(), block.get());
-            webkit_user_content_manager_add_script(ucm, script);
-            webkit_user_script_unref(script);
+            // (v1.08) world "MAIN": the page's own world. webkit_user_script_new_for_world takes no NULL world (its
+            // assertion failed, it returned NULL, and adding that crashed OrbisWeb: issue #8, Ajar)
+            WebKitUserScript *script = main_world ? webkit_user_script_new(source.c_str(), frames, when, allow.get(), block.get())
+                                                  : webkit_user_script_new_for_world(source.c_str(), frames, when, world.c_str(),
+                                                        allow.get(), block.get());
+            if (script) {
+                webkit_user_content_manager_add_script(ucm, script);
+                webkit_user_script_unref(script);
+            }
         }
     };
     // collect matches first (the API goes in before every script)
@@ -687,12 +692,6 @@ void attach_extensions(int tab, WebKitUserContentManager *ucm)
     for (auto &e : E)
         if (e->enabled && e->error.empty())
             add_content_scripts(*e, ucm, tab);
-}
-
-void refresh_tabs()
-{
-    for (auto &[tab, ucm] : tab_ucms)
-        attach_extensions(tab, ucm);
 }
 
 std::string background_page(const Extension &e)
@@ -1603,6 +1602,12 @@ void compile_adblock()
 }
 
 } // namespace
+
+void refresh_tabs()
+{
+    for (auto &[tab, ucm] : tab_ucms)
+        attach_extensions(tab, ucm);
+}
 
 void init(const Browser &browser)
 {

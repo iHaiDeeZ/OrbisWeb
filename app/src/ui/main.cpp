@@ -64,6 +64,9 @@ void ps4_kit_configure_heap(ps4_kit_heap_options *options)
 }
 }
 
+extern "C" int sceKernelIsNeoMode(void);
+extern "C" int sceKernelGetSystemSwVersion(void *);
+
 int main(int, char **)
 {
     // thread stacks come out of the flexible memory pool the web process needs (child/child_main.cpp):
@@ -91,6 +94,13 @@ int main(int, char **)
         const int result = sceSysmoduleLoadModuleInternal(id);
         if (result)
             wisp_log("module %#x: %#x", id, result);
+    }
+    {
+        // (v1.09) which console and firmware, for reports from other people's consoles
+        struct { size_t size; char text[0x1c]; uint32_t number; } sw = { 0x28, {}, 0 };
+        const int got = sceKernelGetSystemSwVersion(&sw);
+        wisp_log("console: %s, firmware %s (%#x)", sceKernelIsNeoMode() ? "PS4 Pro" : "PS4 (base or Slim)",
+            got ? "?" : sw.text, sw.number);
     }
     char heap[160];
     ps4rt_heap_report(heap, sizeof heap);
